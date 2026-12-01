@@ -1,5 +1,7 @@
 # dosya Backup (WordPress plugin)
 
+dosya.dev is cloud storage for photographers, video editors and small teams who work with large files, with no download fees.
+
 A backup, restore and migration plugin for WordPress, built by
 [dosya.dev](https://dosya.dev). It backs up the database and files in small
 resumable steps, restores a site at any size for free, moves a site to a new
