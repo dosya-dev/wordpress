@@ -22,6 +22,28 @@ final class DbImporter
     public static function shadowName(string $table): string { return 'dosya_t_' . substr(md5($table), 0, 16); }
     public static function oldName(string $table): string { return 'dosya_o_' . substr(md5($table), 0, 16); }
 
+    private const DDL_SHAPES = [
+        'table' => '/^CREATE TABLE `' . DbDumper::TABLE_TOKEN . '`\s*\(/',
+        'view' => '/^CREATE\s+(OR\s+REPLACE\s+)?(ALGORITHM\s*=\s*\w+\s+)?(SQL\s+SECURITY\s+\w+\s+)?VIEW\s/i',
+        'trigger' => '/^CREATE\s+TRIGGER\s/i',
+    ];
+
+    /**
+     * The statements of a schema, view or trigger file, refused unless the file
+     * holds exactly the one statement of that kind the dumper writes. Anything
+     * else between the markers (an UPDATE on wp_users, a second statement) would
+     * otherwise run as the database user during a routine-looking restore.
+     */
+    public static function ddlStatements(string $sql, string $kind, string $table): array
+    {
+        $stmts = DbDumper::splitStatements($sql);
+        $shape = self::DDL_SHAPES[$kind] ?? null;
+        if ($shape === null || count($stmts) !== 1 || preg_match($shape, ltrim($stmts[0])) !== 1) {
+            throw new DbException('Unexpected ' . $kind . ' definition in the backup of ' . $table);
+        }
+        return $stmts;
+    }
+
     public static function mapName(string $name, string $old, string $new): string
     {
         return strncmp($name, $old, strlen($old)) === 0 ? $new . substr($name, strlen($old)) : $name;
@@ -62,7 +84,7 @@ final class DbImporter
             if (!$c['created']) {
                 $supported = $supported ?? array_column($this->db->rows('SHOW COLLATION'), 'Collation');
                 $this->db->exec('DROP TABLE IF EXISTS ' . $shadow);
-                foreach (DbDumper::splitStatements($this->reader->readAll($t['schema'])) as $stmt) {
+                foreach (self::ddlStatements($this->reader->readAll($t['schema']), 'table', $t['old']) as $stmt) {
                     [$stmt, $subs] = Collation::rewrite(str_replace('`' . DbDumper::TABLE_TOKEN . '`', $shadow, $stmt), $supported);
                     $c['collations'] = array_merge($c['collations'], $subs);
                     $this->db->exec($stmt);
@@ -168,8 +190,9 @@ final class DbImporter
             foreach ($c[$key] as $name => $loc) {
                 $newName = self::mapName((string) $name, $c['old_prefix'], $c['new_prefix']);
                 try {
+                    $stmts = self::ddlStatements($this->reader->readAll($loc), strtolower($kind), (string) $name);
                     $this->db->exec('DROP ' . $kind . ' IF EXISTS ' . $this->db->ident($newName));
-                    foreach (DbDumper::splitStatements($this->reader->readAll($loc)) as $stmt) {
+                    foreach ($stmts as $stmt) {
                         $this->db->exec($c['old_prefix'] === $c['new_prefix'] ? $stmt : str_replace('`' . $c['old_prefix'], '`' . $c['new_prefix'], $stmt));
                     }
                 } catch (\Throwable $e) {
