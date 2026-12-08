@@ -5,6 +5,7 @@ use Dosya\Backup\Archive\Format;
 use Dosya\Backup\Archive\Manifest;
 use Dosya\Backup\Db\UrlPairs;
 use Dosya\Backup\Scan\Excludes;
+use Dosya\Backup\Support\PathGuard;
 
 final class RestorePlan
 {
@@ -56,12 +57,17 @@ final class RestorePlan
         ];
     }
 
+    /**
+     * Decides which archive entries a restore writes. Paths that are not in canonical form are refused here and by
+     * the restorer's destination resolution (both use PathGuard), and protected paths compare on a case- and
+     * Windows-alias-folded key, so "./wp-config.php" or "WP-CONFIG.PHP" cannot slip past the protected list.
+     */
     public static function selector(array $plan): callable
     {
-        $protected = new Excludes($plan['protected']);
+        $protected = new Excludes(array_map('strtolower', $plan['protected']));
         $only = $plan['paths'] ? new Excludes($plan['paths']) : null;
         return function (string $path, int $type) use ($plan, $protected, $only): bool {
-            if ($plan['scope'] === 'db' || $protected->matches($path)) {
+            if ($plan['scope'] === 'db' || !PathGuard::isCanonical($path) || $protected->matches(PathGuard::foldKey($path))) {
                 return false;
             }
             return $only === null || $only->matches($path) || $type === Format::TYPE_DIR;

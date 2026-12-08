@@ -2,6 +2,7 @@
 namespace Dosya\Backup\Tests\unit\Restore;
 
 use Dosya\Backup\Archive\Format;
+use Dosya\Backup\Jobs\RestorePlan;
 use Dosya\Backup\Restore\FileRestorer;
 use Dosya\Backup\Support\Budget;
 use Dosya\Backup\Support\Fs;
@@ -73,6 +74,43 @@ final class FileRestorerTest extends TestCase
         ], function (string $path): bool { return $path !== 'wp-config.php'; });
         $this->assertSame('TARGET CONFIG', file_get_contents($this->root . '/wp-config.php'));
         $this->assertSame('idx', file_get_contents($this->root . '/index.php'));
+    }
+
+    /** Bounty ct_mFKI: "./wp-config.php" passed the protected list and was then resolved onto wp-config.php. */
+    public function testNoncanonicalAliasesOfProtectedPathsDoNotOverwriteThem(): void
+    {
+        file_put_contents($this->root . '/wp-config.php', 'TARGET CONFIG');
+        mkdir($this->root . '/wp-content/mu-plugins', 0777, true);
+        file_put_contents($this->root . '/wp-content/mu-plugins/dosya-restore-guard.php', 'TARGET GUARD');
+        $aliases = ['./wp-config.php', '.\\wp-config.php', './/wp-config.php', 'foo/../wp-config.php', 'a/b/../../wp-config.php',
+            './wp-content/mu-plugins/dosya-restore-guard.php', 'wp-content//mu-plugins/dosya-restore-guard.php'];
+        $entries = ['wp-content' => ['t' => Format::TYPE_DIR], 'index.php' => ['t' => Format::TYPE_FILE, 'data' => 'idx']];
+        foreach ($aliases as $a) {
+            $entries[$a] = ['t' => Format::TYPE_FILE, 'data' => 'EVIL'];
+        }
+        $this->restore($entries, RestorePlan::selector(['scope' => 'full', 'protected' => RestorePlan::ALWAYS_PROTECTED, 'paths' => null]));
+        $this->assertSame('TARGET CONFIG', file_get_contents($this->root . '/wp-config.php'));
+        $this->assertSame('TARGET GUARD', file_get_contents($this->root . '/wp-content/mu-plugins/dosya-restore-guard.php'));
+        $this->assertSame('idx', file_get_contents($this->root . '/index.php'));
+        $this->assertFileDoesNotExist($this->root . '/foo');
+        $all = implode("\n", $this->warnings);
+        foreach ($aliases as $a) {
+            $this->assertStringContainsString('Skipped unsafe path ' . $a, $all);
+        }
+        $this->assertCount(count($aliases), $this->warnings);
+    }
+
+    public function testCaseVariantOfProtectedPathIsNotRestored(): void
+    {
+        file_put_contents($this->root . '/wp-config.php', 'TARGET CONFIG');
+        $this->restore([
+            'WP-CONFIG.PHP' => ['t' => Format::TYPE_FILE, 'data' => 'EVIL'],
+            'wp-content/uploads/a.txt' => ['t' => Format::TYPE_FILE, 'data' => 'a'],
+        ], RestorePlan::selector(['scope' => 'full', 'protected' => RestorePlan::ALWAYS_PROTECTED, 'paths' => null]));
+        $this->assertSame('TARGET CONFIG', file_get_contents($this->root . '/wp-config.php'));
+        clearstatcache();
+        $this->assertTrue(!is_file($this->root . '/WP-CONFIG.PHP') || file_get_contents($this->root . '/WP-CONFIG.PHP') === 'TARGET CONFIG');
+        $this->assertSame('a', file_get_contents($this->root . '/wp-content/uploads/a.txt'));
     }
 
     public function testArchivedSymlinkCannotRedirectLaterFiles(): void

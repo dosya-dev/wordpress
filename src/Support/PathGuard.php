@@ -4,26 +4,56 @@ namespace Dosya\Backup\Support;
 
 final class PathGuard
 {
+    /**
+     * The one spelling of an archive path that restore accepts: relative, "/" separated, no empty, "." or ".." segment,
+     * no backslash, no NUL, no drive letter. The backup side only ever writes this form, so anything else came from a
+     * crafted archive. Both the restore selector (protected paths, selected paths) and the destination resolution go
+     * through this check, so a path cannot pass the protection rule in one spelling and land on a protected file in another.
+     */
+    public static function canonical(string $rel): string
+    {
+        if (!self::isCanonical($rel)) {
+            throw new \InvalidArgumentException('Unsafe path in backup: ' . $rel);
+        }
+        return $rel;
+    }
+
+    public static function isCanonical(string $rel): bool
+    {
+        if ($rel === '' || strpos($rel, "\0") !== false || strpos($rel, '\\') !== false || $rel[0] === '/'
+            || preg_match('#^[A-Za-z]:#', $rel) === 1) {
+            return false;
+        }
+        foreach (explode('/', $rel) as $seg) {
+            if ($seg === '' || $seg === '.' || $seg === '..') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Comparison key for protected-path checks. Case-insensitive filesystems (macOS, Windows) and Windows name rules
+     * (trailing dots and spaces dropped, "name:stream") make several spellings open the same file, so the key folds
+     * ASCII case, drops trailing dots and spaces and cuts each segment at the first ":". Only used for matching,
+     * never to build a destination.
+     */
+    public static function foldKey(string $rel): string
+    {
+        $segs = explode('/', strtolower($rel));
+        foreach ($segs as $i => $seg) {
+            $colon = strpos($seg, ':');
+            if ($colon !== false) {
+                $seg = substr($seg, 0, $colon);
+            }
+            $segs[$i] = rtrim($seg, '. ');
+        }
+        return implode('/', $segs);
+    }
+
     public static function resolve(string $root, string $rel): string
     {
-        $rel = str_replace('\\', '/', $rel);
-        if ($rel === '' || strpos($rel, "\0") !== false || $rel[0] === '/' || preg_match('#^[A-Za-z]:#', $rel) === 1) {
-            throw new \InvalidArgumentException('Unsafe path in backup: ' . $rel);
-        }
-        $parts = [];
-        foreach (explode('/', $rel) as $seg) {
-            if ($seg === '' || $seg === '.') {
-                continue;
-            }
-            if ($seg === '..') {
-                throw new \InvalidArgumentException('Unsafe path in backup: ' . $rel);
-            }
-            $parts[] = $seg;
-        }
-        if (!$parts) {
-            throw new \InvalidArgumentException('Unsafe path in backup: ' . $rel);
-        }
-        return rtrim($root, '/') . '/' . implode('/', $parts);
+        return rtrim($root, '/') . '/' . self::canonical($rel);
     }
 
     public static function normalize(string $abs): string

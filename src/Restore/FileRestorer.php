@@ -49,6 +49,12 @@ final class FileRestorer
             $row = $this->m->files[$c['i']];
             $path = PathCodec::unpack($row);
             $type = (int) $row['t'];
+            if (!PathGuard::isCanonical($path)) {
+                // checked before the selector: the selector refuses these too, but silently
+                $warn(Text::utf8('Skipped unsafe path ' . $path));
+                $c['i']++;
+                continue;
+            }
             if (!($this->selects)($path, $type)) {
                 $c['i']++;
                 continue;
@@ -118,7 +124,8 @@ final class FileRestorer
             $c['mi']++;
             $path = PathCodec::unpack($row);
             $type = (int) $row['t'];
-            if ($type === Format::TYPE_SYMLINK || !($this->selects)($path, $type)) {
+            if ($type === Format::TYPE_SYMLINK || !PathGuard::isCanonical($path) || !($this->selects)($path, $type)) {
+                // a noncanonical path was already reported by fetch()
                 continue;
             }
             try {
@@ -189,7 +196,7 @@ final class FileRestorer
                 $pos = $end;
                 $path = PathCodec::unpack($row);
                 $target = PathCodec::unpack($row['l']);
-                if (!($this->selects)($path, Format::TYPE_SYMLINK)) {
+                if (!PathGuard::isCanonical($path) || !($this->selects)($path, Format::TYPE_SYMLINK)) {
                     continue;
                 }
                 try {

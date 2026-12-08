@@ -47,6 +47,31 @@ final class RestorePlanTest extends TestCase
         $this->assertTrue($moved('wp-content/uploads/.htaccess', Format::TYPE_FILE));
     }
 
+    /** @dataProvider protectedAliases */
+    public function testNoncanonicalOrCaseVariantOfProtectedPathIsRefused(string $path): void
+    {
+        $sel = RestorePlan::selector(['scope' => 'full', 'protected' => RestorePlan::ALWAYS_PROTECTED, 'paths' => null]);
+        $this->assertFalse($sel($path, Format::TYPE_FILE));
+    }
+
+    public function protectedAliases(): array
+    {
+        return [
+            ['./wp-config.php'], ['.\\wp-config.php'], ['.//wp-config.php'], ['foo/../wp-config.php'], ['/wp-config.php'],
+            ['WP-CONFIG.PHP'], ['wp-config.php.'], ['wp-config.php::$DATA'],
+            ['./wp-content/mu-plugins/dosya-restore-guard.php'], ['wp-content//mu-plugins/dosya-restore-guard.php'],
+            ['wp-content/plugins/Dosya-Backup-Restore-Migration/dosya-backup.php'], ['wp-content/./dosya-restore.lock'],
+        ];
+    }
+
+    public function testNoncanonicalPathIsRefusedEvenWhenSelected(): void
+    {
+        $sel = RestorePlan::selector(['scope' => 'files', 'protected' => RestorePlan::ALWAYS_PROTECTED, 'paths' => ['**']]);
+        $this->assertTrue($sel('wp-content/uploads/a.jpg', Format::TYPE_FILE));
+        $this->assertFalse($sel('./wp-content/uploads/a.jpg', Format::TYPE_FILE));
+        $this->assertFalse($sel('wp-content/uploads/../../index.php', Format::TYPE_FILE));
+    }
+
     public function testMigrationBuildsUrlAndPathPairs(): void
     {
         $plan = RestorePlan::build($this->manifest(), $this->site('https://new.test', '/srv/new'), []);

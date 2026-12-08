@@ -8,8 +8,17 @@ final class PathGuardTest extends TestCase
 {
     public function testResolvesNormalPaths(): void
     {
-        $this->assertSame('/r/a/b', PathGuard::resolve('/r/', 'a/./b'));
-        $this->assertSame('/r/a/b', PathGuard::resolve('/r', 'a//b/'));
+        $this->assertSame('/r/a/b', PathGuard::resolve('/r/', 'a/b'));
+        $this->assertSame('/r/.htaccess', PathGuard::resolve('/r', '.htaccess'));
+        $this->assertSame('/r/a/..b/c.', PathGuard::resolve('/r', 'a/..b/c.'));
+    }
+
+    public function testFoldKeyCollapsesAliasesOfOneFile(): void
+    {
+        $this->assertSame('wp-config.php', PathGuard::foldKey('WP-Config.PHP'));
+        $this->assertSame('wp-config.php', PathGuard::foldKey('wp-config.php. .'));
+        $this->assertSame('wp-config.php', PathGuard::foldKey('wp-config.php::$DATA'));
+        $this->assertSame('wp-content/a.txt', PathGuard::foldKey('WP-CONTENT./a.txt'));
     }
 
     /** @dataProvider badPaths */
@@ -21,7 +30,10 @@ final class PathGuardTest extends TestCase
 
     public function badPaths(): array
     {
-        return [['../etc/passwd'], ['a/../../x'], ['/etc/passwd'], ['C:/x'], ["a\0b"], [''], ['.']];
+        return [['../etc/passwd'], ['a/../../x'], ['/etc/passwd'], ['C:/x'], ["a\0b"], [''], ['.'],
+            // noncanonical spellings: refused, not normalised, so they cannot alias a protected path
+            ['./wp-config.php'], ['.\\wp-config.php'], ['.//wp-config.php'], ['foo/../wp-config.php'], ['a/./b'], ['a//b'],
+            ['a/b/'], ['a\\b'], ['\\wp-config.php'], ['c:wp-config.php'], ['..']];
     }
 
     public function testNormalizeAndInside(): void
