@@ -1,6 +1,8 @@
 <?php
 namespace Dosya\Backup\Tests\integration\Db;
 
+use Dosya\Backup\Db\DbDumper;
+use Dosya\Backup\Db\DbImporter;
 use Dosya\Backup\Support\Budget;
 use Dosya\Backup\Support\Fs;
 use Dosya\Backup\Tests\integration\DbTestCase;
@@ -40,6 +42,41 @@ final class DbDumperTest extends DbTestCase
         Fixture::replay($this->db, $m, $r, $this->prefix . 'posts', $this->prefix . 'copy');
         $this->assertSame($this->allRows($this->t('posts'), 'id'), $this->allRows($this->t('copy'), 'id'));
         $this->assertSame(5, $m->meta['rows'][$this->prefix . 'posts']);
+    }
+
+    /** Every statement the dumper writes from real server output passes the restore's grammar check (ct_t2yf). */
+    public function testRealDumpOutputPassesTheImportGrammar(): void
+    {
+        $this->db->exec('CREATE TABLE ' . $this->t('posts') . " (ID BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, post_title TEXT COLLATE utf8mb4_unicode_ci COMMENT 'it''s a (title)',"
+            . " post_content LONGTEXT, raw BLOB, price DECIMAL(10,2) DEFAULT '1.50', f DOUBLE, d DATETIME NOT NULL DEFAULT '0000-00-00 00:00:00',"
+            . " ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, j JSON, e ENUM('a','b''c') DEFAULT 'a', bits BIT(8),"
+            . " g INT AS (ID * 2) VIRTUAL, s VARCHAR(20) AS (LEFT(post_title, 5)) STORED,"
+            . " UNIQUE KEY u (post_title(100)), FULLTEXT KEY ft (post_content), CONSTRAINT ck CHECK (f > -1e20 AND e <> 'zz'))"
+            . " ENGINE=InnoDB AUTO_INCREMENT=5 DEFAULT CHARSET=utf8mb4 ROW_FORMAT=DYNAMIC COMMENT='posts ) SELECT * FROM wp_users'");
+        $this->db->exec('CREATE TABLE ' . $this->t('aria') . ' (id INT PRIMARY KEY, v VARCHAR(5)) ENGINE=Aria PAGE_CHECKSUM=1 TRANSACTIONAL=1 DEFAULT CHARSET=latin1');
+        $this->db->exec('CREATE TABLE ' . $this->t('isam') . ' (id INT, v VARCHAR(5)) ENGINE=MyISAM CHECKSUM=1 DELAY_KEY_WRITE=1 MAX_ROWS=100 PACK_KEYS=1');
+        $this->db->exec('CREATE TABLE ' . $this->t('parts') . " (id INT NOT NULL, c CHAR(1)) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10) COMMENT = 'p', PARTITION p1 VALUES LESS THAN MAXVALUE)");
+        $vals = ["it's", "multi\nline\r\n\"quoted\" \\ back \x1a", 'ünïcödé 🎉', '', null];
+        foreach ($vals as $i => $v) {
+            $this->db->exec('INSERT INTO ' . $this->t('posts') . ' (ID, post_title, post_content, raw, f, j, bits) VALUES (' . $i . ', ' . $this->db->quote($v === null ? null : $v . $i)
+                . ', ' . $this->db->quote($v) . ', ' . ($v === null ? 'NULL' : '0x' . bin2hex("\0\xff'" . $v)) . ", -1.5e10, '{\"a\":[1,\"x y\"]}', b'10100101')");
+        }
+        foreach ([$this->t('aria'), $this->t('isam'), $this->t('parts')] as $i => $t) {
+            $this->db->exec("INSERT INTO $t VALUES (1, 'x'), (-20, NULL), (30, '\\\\')");
+        }
+        [$m, $r] = Fixture::dump($this->db, $this->dir, 2);
+        $seen = 0;
+        foreach (['posts', 'aria', 'isam', 'parts'] as $name) {
+            $t = $m->tables[$this->prefix . $name];
+            DbImporter::ddlStatements($r->readAll($t['schema']), 'table', $name);
+            foreach ($t['parts'] as $loc) {
+                foreach (DbDumper::splitStatements($r->readAll($loc)) as $stmt) {
+                    DbImporter::assertDumpedInsert($stmt, $name);
+                    $seen++;
+                }
+            }
+        }
+        $this->assertGreaterThanOrEqual(4, $seen);
     }
 
     public function testBigintPrimaryKeyAbove2pow53(): void

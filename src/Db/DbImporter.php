@@ -22,26 +22,41 @@ final class DbImporter
     public static function shadowName(string $table): string { return 'dosya_t_' . substr(md5($table), 0, 16); }
     public static function oldName(string $table): string { return 'dosya_o_' . substr(md5($table), 0, 16); }
 
+    /**
+     * Triggers are not a kind here: a trigger body is arbitrary SQL that runs
+     * as the database user on every matching write, including the restore's
+     * own writes right after the swap (report ct_t2yf). doSwap() skips them.
+     */
     private const DDL_SHAPES = [
-        'table' => '/^CREATE TABLE `' . DbDumper::TABLE_TOKEN . '`\s*\(/',
         'view' => '/^CREATE\s+(OR\s+REPLACE\s+)?(ALGORITHM\s*=\s*\w+\s+)?(SQL\s+SECURITY\s+\w+\s+)?VIEW\s/i',
-        'trigger' => '/^CREATE\s+TRIGGER\s/i',
     ];
 
     /**
-     * The statements of a schema, view or trigger file, refused unless the file
-     * holds exactly the one statement of that kind the dumper writes. Anything
-     * else between the markers (an UPDATE on wp_users, a second statement) would
-     * otherwise run as the database user during a routine-looking restore.
+     * The statements of a schema or view file, refused unless the file holds
+     * exactly the one statement of that kind the dumper writes. Anything else
+     * between the markers (an UPDATE on wp_users, a second statement, a CREATE
+     * TABLE ... SELECT) would otherwise run as the database user during a
+     * routine-looking restore. A table must match DumpGrammar::isDumpedCreateTable
+     * as a whole, not just its first words.
      */
     public static function ddlStatements(string $sql, string $kind, string $table): array
     {
         $stmts = DbDumper::splitStatements($sql);
-        $shape = self::DDL_SHAPES[$kind] ?? null;
-        if ($shape === null || count($stmts) !== 1 || preg_match($shape, ltrim($stmts[0])) !== 1) {
+        $ok = count($stmts) === 1 && ($kind === 'table'
+            ? DumpGrammar::isDumpedCreateTable(ltrim($stmts[0]))
+            : isset(self::DDL_SHAPES[$kind]) && preg_match(self::DDL_SHAPES[$kind], ltrim($stmts[0])) === 1);
+        if (!$ok) {
             throw new DbException('Unexpected ' . $kind . ' definition in the backup of ' . $table);
         }
         return $stmts;
+    }
+
+    /** Refuses a data statement unless it is exactly an INSERT the dumper writes (DumpGrammar::isDumpedInsert). */
+    public static function assertDumpedInsert(string $stmt, string $table): void
+    {
+        if (!DumpGrammar::isDumpedInsert($stmt)) {
+            throw new DbException('Unexpected statement in the backup of ' . $table);
+        }
     }
 
     public static function mapName(string $name, string $old, string $new): string
@@ -108,9 +123,7 @@ final class DbImporter
                 $head = 'INSERT INTO `' . DbDumper::TABLE_TOKEN . '`';
                 $verb = $unique ? 'REPLACE INTO ' : 'INSERT INTO ';
                 foreach (DbDumper::splitStatements($this->reader->readAll($t['parts'][$c['part']])) as $stmt) {
-                    if (strncmp($stmt, $head, strlen($head)) !== 0) {
-                        throw new DbException('Unexpected statement in the backup of ' . $t['old']);
-                    }
+                    self::assertDumpedInsert($stmt, $t['old']);
                     $c['count'] += $this->db->exec($verb . $shadow . substr($stmt, strlen($head)));
                 }
                 $c['part']++;
@@ -186,7 +199,14 @@ final class DbImporter
         if ($renames) {
             $this->db->exec('RENAME TABLE ' . implode(', ', $renames));
         }
-        foreach (['views' => 'VIEW', 'triggers' => 'TRIGGER'] as $key => $kind) {
+        if ($c['triggers']) {
+            $warn(sprintf(
+                'Skipped %d database trigger(s) from the backup (%s): a restored trigger runs SQL from the backup file on every write. Recreate them by hand if the site needs them.',
+                count($c['triggers']),
+                implode(', ', array_slice(array_map('strval', array_keys($c['triggers'])), 0, 5)) . (count($c['triggers']) > 5 ? ', ...' : '')
+            ));
+        }
+        foreach (['views' => 'VIEW'] as $key => $kind) {
             foreach ($c[$key] as $name => $loc) {
                 $newName = self::mapName((string) $name, $c['old_prefix'], $c['new_prefix']);
                 try {

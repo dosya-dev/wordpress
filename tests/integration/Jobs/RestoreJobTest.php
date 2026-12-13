@@ -159,22 +159,27 @@ final class RestoreJobTest extends DbTestCase
         $this->assertSame(1, $snap->meta['rows'][$this->target . 'posts']);
     }
 
-    public function testViewsAndTriggersFromARealDumpPassTheRestoreCheck(): void
+    public function testViewsRestoreAndTriggersAreSkippedWithAWarning(): void
     {
-        // The importer refuses view and trigger files that are not one CREATE
-        // VIEW / CREATE TRIGGER statement; real MySQL output must still pass.
+        // A view file must be one CREATE VIEW, and real MySQL output passes.
+        // Triggers are never restored (ct_t2yf): their body is SQL from the
+        // backup file that would run on every write, the restore's own included.
         $src = $this->db->ident($this->prefix . 'pv');
         $this->db->exec("CREATE VIEW $src AS SELECT ID FROM " . $this->db->ident($this->prefix . 'posts'));
         $this->db->exec('CREATE TRIGGER ' . $this->db->ident($this->prefix . 'pt') . ' BEFORE INSERT ON '
             . $this->db->ident($this->prefix . 'posts') . " FOR EACH ROW SET NEW.post_content = CONCAT('t:', NEW.post_content)");
         try {
             $id = $this->backupA();
+            $this->assertArrayHasKey($this->prefix . 'pt', $this->store->load($id)->triggers);
             $r = $this->drive($this->restoreJob(), RestoreJob::initialCursor(RestorePlan::build($this->store->load($id), $this->siteB(), [])));
             $this->assertSame('done', $r['state'], (string) ($r['error'] ?? ''));
-            $this->assertStringNotContainsString('Could not restore', implode("\n", $r['result']['warnings'] ?? []));
+            $warnings = implode("\n", $r['result']['warnings'] ?? []);
+            $this->assertStringNotContainsString('Could not restore', $warnings);
+            $this->assertStringContainsString('Skipped 1 database trigger(s) from the backup (' . $this->prefix . 'pt)', $warnings);
             $this->assertSame('3', (string) $this->tdb->value('SELECT COUNT(*) FROM ' . $this->tdb->ident($this->target . 'pv')));
+            $this->assertSame([], $this->tdb->rows('SHOW TRIGGERS LIKE ' . $this->tdb->quote($this->target . '%')));
             $this->tdb->exec('INSERT INTO ' . $this->tdb->ident($this->target . 'posts') . " (post_content) VALUES ('x')");
-            $this->assertSame('t:x', $this->tdb->value('SELECT post_content FROM ' . $this->tdb->ident($this->target . 'posts') . ' ORDER BY ID DESC LIMIT 1'));
+            $this->assertSame('x', $this->tdb->value('SELECT post_content FROM ' . $this->tdb->ident($this->target . 'posts') . ' ORDER BY ID DESC LIMIT 1'));
         } finally {
             $this->db->exec("DROP VIEW IF EXISTS $src");
             $this->tdb->exec('DROP VIEW IF EXISTS ' . $this->tdb->ident($this->target . 'pv'));

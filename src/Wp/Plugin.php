@@ -187,7 +187,24 @@ final class Plugin
     /** The saved connection, or null when not connected or the saved key cannot be opened (see SiteKeyStore::state). */
     public static function connection(): ?Connection
     {
-        return (new SiteKeyStore())->load();
+        $c = (new SiteKeyStore())->load();
+        if ($c !== null) {
+            $c->baseUrl = self::connectionBase($c->baseUrl, defined('WP_DEBUG') && WP_DEBUG, self::apiBase());
+        }
+        return $c;
+    }
+
+    /**
+     * The API host a saved connection talks to. base_url sits unsealed in the
+     * dosya_backup_connection option (only site_key is encrypted), so in
+     * production it is ignored and the client always uses apiBase(): an edited
+     * option row cannot send the site key and backups to another host (report
+     * ct_t2yf). Under WP_DEBUG the stored value is kept, as apiBase() does for
+     * its own override.
+     */
+    public static function connectionBase(string $stored, bool $debug, string $apiBase): string
+    {
+        return $debug && $stored !== '' ? $stored : $apiBase;
     }
 
     /** An authenticated client, or null when there is no readable connection. */
