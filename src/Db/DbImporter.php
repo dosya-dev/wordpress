@@ -59,13 +59,39 @@ final class DbImporter
         }
     }
 
+    /**
+     * Refuses a view definition whose own name (the one the server would create)
+     * is not the manifest's view: a manifest key under this install's prefix
+     * must not carry `CREATE VIEW b_posts ...` for another install in the body.
+     * Table files need no such check: their CREATE and INSERT name the dumper's
+     * token and only ever reach the shadow table (DumpGrammar).
+     */
+    public static function assertDdlTargets(string $stmt, string $expected, string $manifestName): void
+    {
+        $actual = DumpGrammar::dumpedViewName(ltrim($stmt));
+        if ($actual === null || $actual !== $expected) {
+            throw new DbException(sprintf(
+                'The view definition in the backup of %s names %s instead; the backup is not consistent and this view was not restored.',
+                $manifestName,
+                $actual === null ? 'no view' : '"' . $actual . '"'
+            ));
+        }
+    }
+
     public static function mapName(string $name, string $old, string $new): string
     {
         return strncmp($name, $old, strlen($old)) === 0 ? $new . substr($name, strlen($old)) : $name;
     }
 
+    /**
+     * The one entry to every statement the importer runs. Every name the
+     * archive gives, and every shadow/old name derived from it, must belong to
+     * this install's prefix (TableNames, report ct_9EQcP49JuaICozePG1Rkp);
+     * the plan is refused whole before a single DROP, CREATE or RENAME.
+     */
     public function plan(Manifest $m, ?array $onlyTables, string $oldPrefix, string $newPrefix): array
     {
+        TableNames::assertRestorable($m, $oldPrefix, $newPrefix);
         $tables = [];
         foreach ($m->tables as $old => $t) {
             if (($onlyTables !== null && !in_array($old, $onlyTables, true)) || $t['schema'] === null) {
@@ -210,10 +236,16 @@ final class DbImporter
             foreach ($c[$key] as $name => $loc) {
                 $newName = self::mapName((string) $name, $c['old_prefix'], $c['new_prefix']);
                 try {
+                    TableNames::assertOwn((string) $name, $newName, $c['new_prefix'], 'view');
                     $stmts = self::ddlStatements($this->reader->readAll($loc), strtolower($kind), (string) $name);
+                    $rewrite = function (string $stmt) use ($c): string {
+                        return $c['old_prefix'] === $c['new_prefix'] ? $stmt : str_replace('`' . $c['old_prefix'], '`' . $c['new_prefix'], $stmt);
+                    };
+                    // the name inside the CREATE VIEW is what the server creates: it must be the manifest's view, not another install's
+                    self::assertDdlTargets($rewrite($stmts[0]), $newName, (string) $name);
                     $this->db->exec('DROP ' . $kind . ' IF EXISTS ' . $this->db->ident($newName));
                     foreach ($stmts as $stmt) {
-                        $this->db->exec($c['old_prefix'] === $c['new_prefix'] ? $stmt : str_replace('`' . $c['old_prefix'], '`' . $c['new_prefix'], $stmt));
+                        $this->db->exec($rewrite($stmt));
                     }
                 } catch (\Throwable $e) {
                     $warn(sprintf('Could not restore %s %s: %s', strtolower($kind), $newName, $e->getMessage()));

@@ -90,6 +90,23 @@ final class DumpGrammar
         return $p + strspn($s, self::WS, $p) === $n;
     }
 
+    /**
+     * The name a dumped view definition creates: `CREATE [OR REPLACE]
+     * [ALGORITHM=x] [SQL SECURITY x] VIEW `name` [(cols)] AS ...` as SHOW CREATE
+     * VIEW prints it (the DEFINER is stripped by the dumper). Null for any
+     * other shape, an unquoted or database-qualified name included, so the
+     * importer can hold the archive to the one view its manifest names
+     * (report ct_9EQcP49JuaICozePG1Rkp).
+     */
+    public static function dumpedViewName(string $sql): ?string
+    {
+        $re = '/^CREATE\s+(?:OR\s+REPLACE\s+)?(?:ALGORITHM\s*=\s*\w+\s+)?(?:SQL\s+SECURITY\s+\w+\s+)?VIEW\s+`((?:[^`]|``)+)`\s+(?:\([^)]*\)\s+)?AS\s/i';
+        if (preg_match($re, $sql, $m) !== 1) {
+            return null;
+        }
+        return str_replace('``', '`', $m[1]);
+    }
+
     /** A backquoted identifier starting at $p (`` escapes a backquote); the offset after it, or -1. */
     private static function ident(string $s, int $p, int $n): int
     {

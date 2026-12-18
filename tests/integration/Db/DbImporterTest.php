@@ -1,6 +1,7 @@
 <?php
 namespace Dosya\Backup\Tests\integration\Db;
 
+use Dosya\Backup\Db\DbException;
 use Dosya\Backup\Db\DbImporter;
 use Dosya\Backup\Db\MysqliDb;
 use Dosya\Backup\Db\UrlPairs;
@@ -113,6 +114,58 @@ final class DbImporterTest extends DbTestCase
             $imp->dropShadows($imp->plan($m, null, $this->prefix, $this->target));
         }
         $this->assertSame('http://live.test', $this->tdb->value("SELECT option_value FROM $live WHERE option_id = 1"));
+    }
+
+    /**
+     * ct_9EQcP49JuaICozePG1Rkp: two installs share the database; an archive restored on ours names the
+     * other's table. The plan is refused before a shadow is created, and the other install keeps its table.
+     */
+    public function testArchiveNamingAnotherInstallsTableIsRefusedBeforeAnythingRuns(): void
+    {
+        $foreign = 'z' . bin2hex(random_bytes(3)) . '_posts';
+        $fq = $this->tdb->ident($foreign);
+        $this->tdb->exec("CREATE TABLE $fq (id INT PRIMARY KEY, title VARCHAR(20))");
+        $this->tdb->exec("INSERT INTO $fq VALUES (1, 'theirs')");
+        try {
+            [$m, $reader] = Fixture::dump($this->db, $this->dir);
+            // the archive keeps our log table's real schema and rows but files them under the other install's name
+            $m->tables[$foreign] = $m->tables[$this->prefix . 'log'];
+            unset($m->tables[$this->prefix . 'log']);
+            $imp = new DbImporter($this->tdb, $reader);
+            try {
+                $imp->plan($m, null, $this->prefix, $this->target);
+                $this->fail('expected the plan to be refused');
+            } catch (DbException $e) {
+                $this->assertStringContainsString('"' . $foreign . '"', $e->getMessage());
+                $this->assertStringContainsString('table prefix "' . $this->target . '"', $e->getMessage());
+            }
+            $this->assertSame('theirs', $this->tdb->value("SELECT title FROM $fq WHERE id = 1"));
+            $this->assertNull($this->tdb->value("SHOW TABLES LIKE '" . DbImporter::shadowName($foreign) . "'"));
+            $this->assertNull($this->tdb->value("SHOW TABLES LIKE '" . DbImporter::shadowName($this->target . 'options') . "'"));
+        } finally {
+            $this->tdb->exec("DROP TABLE IF EXISTS $fq");
+        }
+    }
+
+    /** A view file whose CREATE VIEW names something other than the manifest's view is skipped with a warning, not run. */
+    public function testViewDefinitionNamingAnotherViewIsNotRestored(): void
+    {
+        $this->db->exec('CREATE VIEW ' . $this->db->ident($this->prefix . 'v') . ' AS SELECT msg FROM ' . $this->db->ident($this->prefix . 'log'));
+        [$m, $reader] = Fixture::dump($this->db, $this->dir);
+        $this->assertArrayHasKey($this->prefix . 'v', $m->views);
+        $m->views[$this->prefix . 'v2'] = $m->views[$this->prefix . 'v'];
+        unset($m->views[$this->prefix . 'v']);
+        $warnings = [];
+        $imp = new DbImporter($this->tdb, $reader);
+        $c = $imp->plan($m, null, $this->prefix, $this->target);
+        do { $c = $imp->import($c, Budget::unlimited()); } while (empty($c['done']));
+        do { $c = $imp->transform($c, [], Budget::unlimited(), function (): void {}); } while ($c['tr']['stage'] !== 'done');
+        $imp->swap($c, function (string $w) use (&$warnings): void { $warnings[] = $w; });
+        $this->assertCount(1, $warnings);
+        $this->assertStringContainsString('names "' . $this->target . 'v" instead', $warnings[0]);
+        $views = array_map(function (array $r): string { return (string) array_values($r)[0]; }, $this->tdb->rows("SHOW FULL TABLES WHERE Table_type = 'VIEW'"));
+        $this->assertNotContains($this->target . 'v', $views);
+        $this->assertNotContains($this->target . 'v2', $views);
     }
 
     public function testResumeAfterPartialPartOnTableWithoutUniqueKey(): void

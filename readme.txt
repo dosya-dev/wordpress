@@ -4,7 +4,7 @@ Tags: backup, restore, migration, clone, database backup
 Requires at least: 6.9
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.3.1
+Stable tag: 0.3.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -42,6 +42,9 @@ dosya terms of service: https://dosya.dev/terms
 4. The dosya tab: connect the site to keep a second copy of every backup off this server.
 
 == Changelog ==
+
+= 0.3.2 =
+* A restore only creates, renames or drops tables and views under this site's own prefix. A backup from another install on a shared database can no longer touch that install's tables; the restore stops with an error instead.
 
 = 0.3.1 =
 * Text domain and folder follow the WordPress.org slug, dosya-backup-restore-migration.

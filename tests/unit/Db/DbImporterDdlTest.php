@@ -4,6 +4,7 @@ namespace Dosya\Backup\Tests\unit\Db;
 use Dosya\Backup\Db\DbDumper;
 use Dosya\Backup\Db\DbException;
 use Dosya\Backup\Db\DbImporter;
+use Dosya\Backup\Db\DumpGrammar;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -109,6 +110,45 @@ final class DbImporterDdlTest extends TestCase
             'default engine' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int) DEFAULT ENGINE=InnoDB')],
             'system versioning' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int) WITH SYSTEM VERSIONING')],
         ];
+    }
+
+    /** @dataProvider viewNames */
+    public function testReadsTheNameADumpedViewCreates(string $sql, ?string $name): void
+    {
+        $this->assertSame($name, DumpGrammar::dumpedViewName($sql));
+    }
+
+    public function viewNames(): array
+    {
+        return [
+            'plain' => ['CREATE VIEW `wp_v` AS select 1', 'wp_v'],
+            'show create view shape' => ['CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `wp_v` AS select `wp_posts`.`ID` AS `ID` from `wp_posts`', 'wp_v'],
+            'or replace' => ['CREATE OR REPLACE VIEW `wp_v` AS select 1', 'wp_v'],
+            'column list' => ['CREATE VIEW `wp_v` (`a`) AS select 1', 'wp_v'],
+            'escaped backquote' => ['CREATE VIEW `wp_v``x` AS select 1', 'wp_v`x'],
+            'unquoted' => ['CREATE VIEW wp_v AS select 1', null],
+            'database-qualified' => ['CREATE VIEW `other`.`wp_v` AS select 1', null],
+            'not a view' => ['CREATE TABLE `wp_v` (`id` int)', null],
+            'no AS' => ['CREATE VIEW `wp_v`', null],
+        ];
+    }
+
+    /**
+     * ct_9EQcP49JuaICozePG1Rkp: the manifest key is checked against our prefix, but the server creates
+     * whatever the statement names, so the two must agree before the view file runs.
+     */
+    public function testViewDefinitionMustNameTheManifestsView(): void
+    {
+        DbImporter::assertDdlTargets('CREATE VIEW `a_v` AS select 1', 'a_v', 'a_v');
+        $this->addToAssertionCount(1);
+        foreach (['CREATE VIEW `b_posts` AS select 1', 'CREATE OR REPLACE VIEW `b_v` AS select 1', 'CREATE VIEW a_v AS select 1'] as $sql) {
+            try {
+                DbImporter::assertDdlTargets($sql, 'a_v', 'a_v');
+                $this->fail($sql);
+            } catch (DbException $e) {
+                $this->assertStringContainsString('The view definition in the backup of a_v names', $e->getMessage());
+            }
+        }
     }
 
     private const WP_POSTS_MYSQL8 = "CREATE TABLE `__DOSYA_TABLE__` (\n"

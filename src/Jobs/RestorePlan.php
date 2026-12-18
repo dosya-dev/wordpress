@@ -3,6 +3,7 @@ namespace Dosya\Backup\Jobs;
 
 use Dosya\Backup\Archive\Format;
 use Dosya\Backup\Archive\Manifest;
+use Dosya\Backup\Db\TableNames;
 use Dosya\Backup\Db\UrlPairs;
 use Dosya\Backup\Scan\Excludes;
 use Dosya\Backup\Support\PathGuard;
@@ -28,6 +29,10 @@ final class RestorePlan
             throw new \InvalidArgumentException('This backup has no files.');
         }
         $site = $m->meta['site'];
+        if ($scope !== 'files') {
+            // refused at the request, before the job, the safety snapshot or any file is touched (report ct_9EQcP49JuaICozePG1Rkp)
+            TableNames::assertRestorable($m, (string) $site['prefix'], $target->tablePrefix());
+        }
         $oldHome = rtrim((string) $site['home'], '/');
         $newHome = rtrim((string) ($opts['new_url'] ?? $target->homeUrl()), '/');
         $oldAbs = rtrim((string) $site['abspath'], '/');

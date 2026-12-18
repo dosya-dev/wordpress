@@ -3,7 +3,7 @@
  * Plugin Name:       dosya Backup
  * Plugin URI:        https://dosya.dev/integration/wordpress/
  * Description:       Back up, restore and migrate your site. Restore is free at any size.
- * Version:           0.3.1
+ * Version:           0.3.2
  * Requires at least: 6.9
  * Requires PHP:      7.4
  * Author:            dosya
@@ -18,7 +18,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('DOSYA_BACKUP_VERSION', '0.3.1');
+define('DOSYA_BACKUP_VERSION', '0.3.2');
 define('DOSYA_BACKUP_FILE', __FILE__);
 define('DOSYA_BACKUP_DIR', __DIR__);
 

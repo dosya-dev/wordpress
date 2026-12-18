@@ -3,6 +3,7 @@ namespace Dosya\Backup\Tests\unit\Jobs;
 
 use Dosya\Backup\Archive\Format;
 use Dosya\Backup\Archive\Manifest;
+use Dosya\Backup\Db\DbException;
 use Dosya\Backup\Jobs\FixedSiteInfo;
 use Dosya\Backup\Jobs\RestorePlan;
 use PHPUnit\Framework\TestCase;
@@ -78,6 +79,37 @@ final class RestorePlanTest extends TestCase
         $this->assertTrue($plan['migration']);
         $this->assertSame('https://new.test', $plan['pairs']['http://old.test']);
         $this->assertSame('/srv/new', $plan['pairs']['/var/www/old']);
+    }
+
+    /**
+     * ct_9EQcP49JuaICozePG1Rkp: an archive naming another install's tables (b_posts next to ours on a
+     * shared database) is refused when the restore is requested, before a job, snapshot or file exists.
+     */
+    public function testArchiveNamingAnotherInstallsTablesIsRefusedAtTheRequest(): void
+    {
+        $m = $this->manifest();
+        $m->tables['b_posts'] = ['schema' => ['b' => 'x', 'v' => 1, 'ho' => 64], 'parts' => []];
+        foreach (['full', 'db'] as $scope) {
+            try {
+                RestorePlan::build($m, $this->site('http://old.test'), ['scope' => $scope]);
+                $this->fail($scope . ': no exception');
+            } catch (DbException $e) {
+                $this->assertStringContainsString('"b_posts"', $e->getMessage());
+                $this->assertStringContainsString('table prefix "wpx_"', $e->getMessage());
+            }
+        }
+        // a files-only restore never touches the database, so the archive's table list is not its concern
+        $this->assertSame('files', RestorePlan::build($m, $this->site('http://old.test'), ['scope' => 'files'])['scope']);
+    }
+
+    public function testMultisiteTablesOfTheSameBasePrefixAreAccepted(): void
+    {
+        $m = $this->manifest();
+        $m->tables['wp_2_posts'] = ['schema' => ['b' => 'x', 'v' => 1, 'ho' => 64], 'parts' => []];
+        $m->tables['wp_sitemeta'] = ['schema' => ['b' => 'x', 'v' => 1, 'ho' => 64], 'parts' => []];
+        $plan = RestorePlan::build($m, $this->site('http://old.test'), []);
+        $this->assertSame('wpx_', $plan['new']['prefix']);
+        $this->assertSame('wp_', $plan['old']['prefix']);
     }
 
     public function testScopeAndPathSelection(): void
