@@ -83,6 +83,28 @@ final class DbImporter
         return strncmp($name, $old, strlen($old)) === 0 ? $new . substr($name, strlen($old)) : $name;
     }
 
+    /** The plugin's own state, by table name without the prefix. A backup never dumps it (BackupJob). */
+    public const PLUGIN_STATE_TABLES = ['dosya_jobs'];
+
+    /**
+     * Whether $new names the plugin's own state on this site. It is never
+     * restored from an archive: the jobs table holds the running restore and
+     * the next queued jobs, so an archive that carried one could swap in a
+     * queued restore with a plan of its own that never went through
+     * RestorePlan (no protected paths, any prefix) and the scheduler would run
+     * it next (bounty report 2026-12-18, ms10). Compared without case, since
+     * MySQL folds table names on case-insensitive file systems.
+     */
+    public static function isPluginState(string $new, string $prefix): bool
+    {
+        foreach (self::PLUGIN_STATE_TABLES as $t) {
+            if (strcasecmp($new, $prefix . $t) === 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * The one entry to every statement the importer runs. Every name the
      * archive gives, and every shadow/old name derived from it, must belong to
@@ -98,9 +120,18 @@ final class DbImporter
                 continue;
             }
             $new = self::mapName($old, $oldPrefix, $newPrefix);
+            if (self::isPluginState($new, $newPrefix)) {
+                continue;
+            }
             $tables[] = ['old' => $old, 'new' => $new, 'shadow' => self::shadowName($new), 'schema' => $t['schema'], 'parts' => $t['parts']];
         }
-        return ['tables' => $tables, 'views' => $onlyTables === null ? $m->views : [], 'triggers' => $onlyTables === null ? $m->triggers : [],
+        $views = [];
+        foreach ($onlyTables === null ? $m->views : [] as $name => $loc) {
+            if (!self::isPluginState(self::mapName((string) $name, $oldPrefix, $newPrefix), $newPrefix)) {
+                $views[$name] = $loc;
+            }
+        }
+        return ['tables' => $tables, 'views' => $views, 'triggers' => $onlyTables === null ? $m->triggers : [],
             'old_prefix' => $oldPrefix, 'new_prefix' => $newPrefix, 'i' => 0, 'part' => 0, 'created' => false, 'count' => 0,
             'checked' => false, 'collations' => [], 'charset' => $m->meta['site']['charset'] ?? null, 'done' => false, 'tr' => null, 'swapped' => null];
     }

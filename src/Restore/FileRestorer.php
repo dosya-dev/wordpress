@@ -20,14 +20,22 @@ final class FileRestorer
     private BackupReader $reader;
     /** @var callable */
     private $selects;
+    /** @var callable|null */
+    private $protects;
 
-    public function __construct(string $root, string $staging, Manifest $m, BackupReader $reader, callable $selects)
+    /**
+     * $protects (site-relative path => bool) is RestorePlan::protects(): it is run again on the path each destination
+     * really resolves to, after in-site symlinks are followed, so a link cannot carry an entry onto a protected file.
+     */
+    public function __construct(string $root, string $staging, Manifest $m, BackupReader $reader, callable $selects,
+        ?callable $protects = null)
     {
         $this->root = rtrim($root, '/');
         $this->staging = rtrim($staging, '/');
         $this->m = $m;
         $this->reader = $reader;
         $this->selects = $selects;
+        $this->protects = $protects;
     }
 
     public static function start(): array
@@ -139,6 +147,10 @@ final class FileRestorer
                 $warn(Text::utf8('Skipped ' . $path . ': its folder points outside the site.'));
                 continue;
             }
+            if ($this->landsOnProtected($dst, $rootReal)) {
+                $warn(Text::utf8('Skipped ' . $path . ': its folder links to a protected path.'));
+                continue;
+            }
             if ($type === Format::TYPE_DIR) {
                 if (is_link($dst) && is_dir($dst)) {
                     $warn(Text::utf8('Kept existing link ' . $path));
@@ -183,6 +195,21 @@ final class FileRestorer
         Fs::rrmdir($this->staging);
     }
 
+    /**
+     * Report ct_15my: the selector judges the archive's spelling of a path, but an existing in-site symlink in the
+     * folder chain (wp-content/uploads/alias -> ../..) can make that spelling land on wp-config.php or in the plugin's
+     * folder. This re-runs the protected match on where $dst really resolves to. A path that cannot be resolved
+     * inside the site counts as protected.
+     */
+    private function landsOnProtected(string $dst, string $rootReal): bool
+    {
+        if ($this->protects === null) {
+            return false;
+        }
+        $rel = PathGuard::realRelative($dst, $rootReal);
+        return $rel === null || !PathGuard::isCanonical($rel) || ($this->protects)($rel);
+    }
+
     private function restoreLinks(int $length, string $rootReal, callable $warn): void
     {
         if ($length === 0) {
@@ -207,6 +234,10 @@ final class FileRestorer
                 }
                 if (!PathGuard::parentInside($link, $rootReal) || !PathGuard::resolvesInside($link, $target, $rootReal)) {
                     $warn(Text::utf8('Skipped link ' . $path . ': it points outside the site.'));
+                    continue;
+                }
+                if ($this->landsOnProtected($link, $rootReal)) {
+                    $warn(Text::utf8('Skipped link ' . $path . ': its folder links to a protected path.'));
                     continue;
                 }
                 if (file_exists($link) && !is_link($link)) {

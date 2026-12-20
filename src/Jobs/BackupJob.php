@@ -10,6 +10,7 @@ use Dosya\Backup\Archive\Sink;
 use Dosya\Backup\Archive\VolumeSet;
 use Dosya\Backup\Db\Db;
 use Dosya\Backup\Db\DbDumper;
+use Dosya\Backup\Db\DbImporter;
 use Dosya\Backup\Db\Escape;
 use Dosya\Backup\Remote\RemoteStage;
 use Dosya\Backup\Remote\RemoteStore;
@@ -104,7 +105,7 @@ final class BackupJob implements Steppable
         if (($msg = $this->diskShortfall($id, (int) ($dbBytes * 0.6))) !== null) {
             return $this->skip($c, $msg);
         }
-        $c['dump'] = (new DbDumper($this->db))->plan($this->site->isMultisite(), [$prefix . 'dosya_jobs']);
+        $c['dump'] = (new DbDumper($this->db))->plan($this->site->isMultisite(), array_map(function (string $t) use ($prefix): string { return $prefix . $t; }, DbImporter::PLUGIN_STATE_TABLES));
         return $this->next('db_dump', $c);
     }
 

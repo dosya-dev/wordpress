@@ -210,4 +210,90 @@ final class FileRestorerTest extends TestCase
         $this->assertTrue(is_link($this->root . '/b'));
         $this->assertMatchesRegularExpression('/\ba\b/', implode("\n", $this->warnings));
     }
+
+    private function restoreProtected(array $entries): void
+    {
+        $plan = ['scope' => 'full', 'protected' => RestorePlan::ALWAYS_PROTECTED, 'paths' => null];
+        [$m, $reader] = ArchiveFixture::build($this->tmp . '/vol', $entries);
+        $fr = new FileRestorer($this->root, $this->root . '/wp-content/dosya-restore-staging/j1', $m, $reader,
+            RestorePlan::selector($plan), RestorePlan::protects($plan));
+        $warn = function (string $w): void { $this->warnings[] = $w; };
+        $c = FileRestorer::start();
+        for ($i = 0; $i < 10000 && empty($c['done']); $i++) {
+            $c = $fr->fetch($c, Budget::unlimited(), $warn);
+        }
+        for ($i = 0; $i < 10000 && empty($c['moved']); $i++) {
+            $c = $fr->move($c, Budget::unlimited(), $warn);
+        }
+        $fr->cleanup();
+    }
+
+    /** Bounty ct_15my: an existing in-site link to the site root carried an entry onto wp-config.php. */
+    public function testExistingLinkToSiteRootCannotCarryAnEntryOntoWpConfig(): void
+    {
+        file_put_contents($this->root . '/wp-config.php', 'TARGET CONFIG');
+        mkdir($this->root . '/wp-content/uploads', 0777, true);
+        symlink('../..', $this->root . '/wp-content/uploads/alias');
+        $this->restoreProtected([
+            'wp-content/uploads/alias/wp-config.php' => ['t' => Format::TYPE_FILE, 'data' => 'EVIL'],
+            'wp-content/uploads/alias/wp-content/mu-plugins/dosya-restore-guard.php' => ['t' => Format::TYPE_FILE, 'data' => 'EVIL'],
+            'wp-content/uploads/alias/wp-content/dosya-restore.lock' => ['t' => Format::TYPE_SYMLINK, 'data' => 'x'],
+        ]);
+        $this->assertSame('TARGET CONFIG', file_get_contents($this->root . '/wp-config.php'));
+        $this->assertFileDoesNotExist($this->root . '/wp-content/mu-plugins/dosya-restore-guard.php');
+        $this->assertFalse(is_link($this->root . '/wp-content/dosya-restore.lock'));
+        $all = implode("\n", $this->warnings);
+        $this->assertStringContainsString('Skipped wp-content/uploads/alias/wp-config.php: its folder links to a protected path.', $all);
+        $this->assertStringContainsString('Skipped link wp-content/uploads/alias/wp-content/dosya-restore.lock', $all);
+        $this->assertCount(3, $this->warnings);
+    }
+
+    /** Bounty ct_15my: an existing in-site link to the plugin's own folder let an entry overwrite the plugin. */
+    public function testExistingLinkToPluginFolderCannotCarryAnEntryIntoThePlugin(): void
+    {
+        $plugin = $this->root . '/wp-content/plugins/dosya-backup-restore-migration';
+        mkdir($plugin, 0777, true);
+        file_put_contents($plugin . '/dosya-backup.php', 'TARGET PLUGIN');
+        mkdir($this->root . '/wp-content/uploads', 0777, true);
+        symlink('../plugins/dosya-backup-restore-migration', $this->root . '/wp-content/uploads/plug');
+        $this->restoreProtected([
+            'wp-content/uploads/plug/dosya-backup.php' => ['t' => Format::TYPE_FILE, 'data' => 'EVIL'],
+            'wp-content/uploads/plug/src/new.php' => ['t' => Format::TYPE_FILE, 'data' => 'EVIL'],
+            'WP-CONTENT/UPLOADS/PLUG/DOSYA-BACKUP.PHP' => ['t' => Format::TYPE_FILE, 'data' => 'EVIL'],
+        ]);
+        $this->assertSame('TARGET PLUGIN', file_get_contents($plugin . '/dosya-backup.php'));
+        $this->assertFileDoesNotExist($plugin . '/src/new.php');
+        $this->assertTrue(is_link($this->root . '/wp-content/uploads/plug'));
+        $this->assertStringContainsString('Skipped wp-content/uploads/plug/dosya-backup.php: its folder links to a protected path.',
+            implode("\n", $this->warnings));
+    }
+
+    /** A leaf link to a protected file is replaced by the restored file, never written through. */
+    public function testLeafLinkToProtectedFileIsReplacedNotWrittenThrough(): void
+    {
+        file_put_contents($this->root . '/wp-config.php', 'TARGET CONFIG');
+        mkdir($this->root . '/wp-content/uploads', 0777, true);
+        symlink('../../wp-config.php', $this->root . '/wp-content/uploads/cfg.php');
+        $this->restoreProtected(['wp-content/uploads/cfg.php' => ['t' => Format::TYPE_FILE, 'data' => 'UPLOAD']]);
+        $this->assertSame('TARGET CONFIG', file_get_contents($this->root . '/wp-config.php'));
+        $this->assertFalse(is_link($this->root . '/wp-content/uploads/cfg.php'));
+        $this->assertSame('UPLOAD', file_get_contents($this->root . '/wp-content/uploads/cfg.php'));
+    }
+
+    public function testNormalUploadsStillRestoreWithTheProtectedRecheck(): void
+    {
+        mkdir($this->root . '/real-uploads');
+        mkdir($this->root . '/wp-content');
+        symlink('../real-uploads', $this->root . '/wp-content/uploads');
+        $this->restoreProtected([
+            'wp-content' => ['t' => Format::TYPE_DIR],
+            'wp-content/uploads/2026/12/photo.jpg' => ['t' => Format::TYPE_FILE, 'data' => 'JPEG'],
+            'wp-content/uploads/2026/12/thumb.jpg' => ['t' => Format::TYPE_SYMLINK, 'data' => 'photo.jpg'],
+            'index.php' => ['t' => Format::TYPE_FILE, 'data' => 'idx'],
+        ]);
+        $this->assertSame('JPEG', file_get_contents($this->root . '/real-uploads/2026/12/photo.jpg'));
+        $this->assertSame('photo.jpg', readlink($this->root . '/real-uploads/2026/12/thumb.jpg'));
+        $this->assertSame('idx', file_get_contents($this->root . '/index.php'));
+        $this->assertSame([], $this->warnings);
+    }
 }

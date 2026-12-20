@@ -69,13 +69,27 @@ final class RestorePlan
      */
     public static function selector(array $plan): callable
     {
-        $protected = new Excludes(array_map('strtolower', $plan['protected']));
+        $protects = self::protects($plan);
         $only = $plan['paths'] ? new Excludes($plan['paths']) : null;
-        return function (string $path, int $type) use ($plan, $protected, $only): bool {
-            if ($plan['scope'] === 'db' || !PathGuard::isCanonical($path) || $protected->matches(PathGuard::foldKey($path))) {
+        return function (string $path, int $type) use ($plan, $protects, $only): bool {
+            if ($plan['scope'] === 'db' || !PathGuard::isCanonical($path) || $protects($path)) {
                 return false;
             }
             return $only === null || $only->matches($path) || $type === Format::TYPE_DIR;
+        };
+    }
+
+    /**
+     * The protected-path match on its own: true when a site-relative path is one a restore must never write. The
+     * selector judges the archive's spelling of a path; the restorer runs this again on the path the destination
+     * really resolves to, so an existing in-site symlink (wp-content/uploads/alias -> ../..) cannot carry an entry
+     * onto wp-config.php or into the plugin's own folder (report ct_15my).
+     */
+    public static function protects(array $plan): callable
+    {
+        $protected = new Excludes(array_map('strtolower', $plan['protected']));
+        return function (string $rel) use ($protected): bool {
+            return $protected->matches(PathGuard::foldKey($rel));
         };
     }
 }

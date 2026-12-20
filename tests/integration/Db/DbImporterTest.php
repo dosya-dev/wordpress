@@ -95,6 +95,32 @@ final class DbImporterTest extends DbTestCase
         $this->assertSame([$this->target . 'capabilities', $this->target . 'user_level', $this->prefix . 'rocket_meta', 'nickname'], $keys);
     }
 
+    /**
+     * Bounty report 2026-12-18 (ms10): an archive that carries the plugin's
+     * jobs table must not replace the live one, or a queued restore with a
+     * plan of the archive's own would run next.
+     */
+    public function testArchiveJobsTableNeverReplacesTheLiveOne(): void
+    {
+        $src = $this->db->ident($this->prefix . 'dosya_jobs');
+        $this->db->exec("CREATE TABLE $src (id INT PRIMARY KEY, state VARCHAR(20))");
+        $this->db->exec("INSERT INTO $src VALUES (1, 'planted')");
+        $live = $this->tdb->ident($this->target . 'dosya_jobs');
+        $this->tdb->exec("CREATE TABLE $live (id INT PRIMARY KEY, state VARCHAR(20))");
+        $this->tdb->exec("INSERT INTO $live VALUES (7, 'running')");
+
+        [$m, $reader] = Fixture::dump($this->db, $this->dir);
+        $this->assertArrayHasKey($this->prefix . 'dosya_jobs', $m->tables);
+        $imp = new DbImporter($this->tdb, $reader);
+        $plan = $imp->plan($m, null, $this->prefix, $this->target);
+        $this->assertNotContains($this->target . 'dosya_jobs', array_column($plan['tables'], 'new'));
+        $this->assertContains($this->target . 'options', array_column($plan['tables'], 'new'));
+        $this->runAll($imp, $plan, []);
+
+        $this->assertSame([['id' => '7', 'state' => 'running']], array_map(function (array $r): array { return array_map('strval', $r); }, $this->tdb->rows("SELECT id, state FROM $live")));
+        $this->db->exec("DROP TABLE $src");
+    }
+
     public function testFailedImportLeavesLiveTablesUntouched(): void
     {
         [$m, $reader] = Fixture::dump($this->db, $this->dir);

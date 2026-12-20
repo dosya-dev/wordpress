@@ -165,6 +165,15 @@ final class DbImporterDdlTest extends TestCase
         . "  KEY `type_status_date` (`post_status`,`post_date`,`ID`)\n"
         . ") ENGINE=InnoDB AUTO_INCREMENT=42 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci";
 
+
+    public function testPluginStateTablesAreMatchedWithoutCase(): void
+    {
+        $this->assertTrue(DbImporter::isPluginState('wp_dosya_jobs', 'wp_'));
+        $this->assertTrue(DbImporter::isPluginState('WP_DOSYA_JOBS', 'wp_'));
+        $this->assertFalse(DbImporter::isPluginState('wp_dosya_jobs_archive', 'wp_'));
+        $this->assertFalse(DbImporter::isPluginState('wp_posts', 'wp_'));
+        $this->assertFalse(DbImporter::isPluginState('wp_2_dosya_jobs', 'wp_'));
+    }
     private const WP_OPTIONS_MARIADB = "CREATE TABLE `__DOSYA_TABLE__` (\n"
         . "  `option_id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,\n"
         . "  `option_name` varchar(191) NOT NULL DEFAULT '',\n"

@@ -88,6 +88,32 @@ final class PathGuard
         return $real !== false && self::inside($real, $rootReal);
     }
 
+    /**
+     * The site-relative path that writing $path really lands on: the nearest existing ancestor goes through realpath()
+     * (so in-site symlinks in the folder chain are followed) and the missing folders plus the leaf name are appended
+     * as they are. The leaf is not followed: the restorer removes a leaf symlink before it writes, so it never writes
+     * through one. Null when the path lands outside $rootReal, on the root itself, or under a dangling link.
+     */
+    public static function realRelative(string $path, string $rootReal): ?string
+    {
+        $tail = [basename($path)];
+        $dir = dirname($path);
+        while (!file_exists($dir) && !is_link($dir) && $dir !== dirname($dir)) {
+            array_unshift($tail, basename($dir));
+            $dir = dirname($dir);
+        }
+        $real = realpath($dir);
+        $rootReal = rtrim($rootReal, '/');
+        if ($real === false) {
+            return null;
+        }
+        $abs = rtrim($real, '/') . '/' . implode('/', $tail);
+        if (strpos($abs, $rootReal . '/') !== 0) {
+            return null;
+        }
+        return substr($abs, strlen($rootReal) + 1);
+    }
+
     /** Resolves $target as the kernel would (symlinks followed before "..") and checks it lands inside $rootReal. */
     public static function resolvesInside(string $linkPath, string $target, string $rootReal): bool
     {

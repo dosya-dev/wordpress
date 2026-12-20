@@ -303,7 +303,7 @@ final class RestoreJob implements Steppable
     private function files(array $plan): FileRestorer
     {
         return new FileRestorer($this->site->absPath(), $this->site->contentDir() . '/dosya-restore-staging/' . $plan['backup_id'],
-            $this->manifest($plan), $this->reader(), RestorePlan::selector($plan));
+            $this->manifest($plan), $this->reader(), RestorePlan::selector($plan), RestorePlan::protects($plan));
     }
 
     private function warner(array &$c): callable
