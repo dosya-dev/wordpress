@@ -12,15 +12,17 @@ use Dosya\Backup\Db\DbImporter;
 use Dosya\Backup\Db\Escape;
 use Dosya\Backup\Restore\FileRestorer;
 use Dosya\Backup\Restore\MaintenanceGuard;
+use Dosya\Backup\Restore\Staging;
 use Dosya\Backup\Scan\Excludes;
 use Dosya\Backup\Support\Budget;
-use Dosya\Backup\Support\Text;
 
-final class RestoreJob implements Steppable
+final class RestoreJob implements Abortable
 {
     public const PLUGIN = 'dosya-backup-restore-migration/dosya-backup.php';
     private const GUARDED = ['queued', 'snapshot', 'files_fetch', 'db_import', 'db_transform', 'files_move', 'db_swap', 'finalize'];
     private const GUARD_TTL = 900;
+    /** From here on the live site changes: first its files, then its tables. */
+    private const COMMITTED = ['files_move', 'db_swap', 'finalize', 'health', 'cleanup'];
 
     private Db $db;
     private LocalStore $store;
@@ -58,9 +60,16 @@ final class RestoreJob implements Steppable
             }
             return $this->dispatch($state, $c, $b);
         } catch (\Throwable $e) {
-            $this->abort($c);
+            // Only the guard. The rest goes in abort(), once the job is saved as failed: when even that cannot be saved,
+            // because the database is gone, a later step goes on from here and needs all that is staged.
+            $this->guard->remove();
             throw $e;
         }
+    }
+
+    public static function committed(): array
+    {
+        return self::COMMITTED;
     }
 
     private function dispatch(string $state, array $c, Budget $b): array
@@ -79,15 +88,23 @@ final class RestoreJob implements Steppable
                 if ($plan['scope'] === 'db') {
                     return $this->next('db_import', $c);
                 }
-                $c['fr'] = $this->files($plan)->fetch($c['fr'] ?? FileRestorer::start(), $b, $warn);
+                if (isset($c['fr'])) {
+                    $this->staging()->open();
+                    $c['fr'] = $this->files($c)->fetch($c['fr'], $b, $warn);
+                } else {
+                    // saved before the folder is made, so a cancel or a crash always knows which one to remove
+                    $c['staging'] = Staging::newName();
+                    $c['fr'] = FileRestorer::start();
+                }
                 $c['progress'] = ['phase' => 'files_fetch', 'done' => $c['fr']['i'], 'total' => count($this->manifest($plan)->files)];
                 return $c['fr']['done'] ? $this->next('db_import', $c) : ['state' => 'files_fetch', 'cursor' => $c];
             case 'db_import':
                 if ($plan['scope'] === 'files' || !$this->manifest($plan)->tables) {
                     return $this->next('files_move', $c);
                 }
-                $imp = $this->importer();
-                $c['imp'] = $imp->import($c['imp'] ?? $imp->plan($this->manifest($plan), $plan['tables'], $plan['old']['prefix'], $plan['new']['prefix']), $b);
+                // the names of the staged tables are saved before the first one is made, for the same reason
+                $c['imp'] = isset($c['imp']) ? $this->importer()->import($c['imp'], $b)
+                    : $this->importer()->plan($this->manifest($plan), $plan['tables'], $plan['old']['prefix'], $plan['new']['prefix']);
                 $c['progress'] = ['phase' => 'db_import', 'done' => $c['imp']['i'], 'total' => count($c['imp']['tables'])];
                 return empty($c['imp']['done']) ? ['state' => 'db_import', 'cursor' => $c] : $this->next('db_transform', $c);
             case 'db_transform':
@@ -100,7 +117,7 @@ final class RestoreJob implements Steppable
                 if ($plan['scope'] === 'db') {
                     return $this->next('db_swap', $c);
                 }
-                $c['fr'] = $this->files($plan)->move($c['fr'], $b, $warn);
+                $c['fr'] = $this->files($c)->move($c['fr'], $b, $warn);
                 return $c['fr']['moved'] ? $this->next('db_swap', $c) : ['state' => 'files_move', 'cursor' => $c];
             case 'db_swap':
                 if (isset($c['imp'])) {
@@ -117,7 +134,7 @@ final class RestoreJob implements Steppable
                         $keep = $options === null ? [] : $this->dosyaOptions(DbImporter::oldName($options));
                     } else {
                         $keep = $options === null ? [] : $this->dosyaOptions($options);
-                        $c['imp'] = $this->importer()->swap($c['imp'], $warn);
+                        $c['imp'] = $this->importer()->swap($c['imp']);
                     }
                     if ($options !== null) {
                         try {
@@ -128,6 +145,8 @@ final class RestoreJob implements Steppable
                             $warn('Could not finish the post-swap step: ' . $e->getMessage());
                         }
                     }
+                    // after the options: without them a process that dies here would leave no plugin to finish the job
+                    $this->importer()->finishSwap($c['imp'], $warn);
                 }
                 if ($this->afterSwap !== null) {
                     try {
@@ -144,11 +163,11 @@ final class RestoreJob implements Steppable
                 $r = ($this->httpGet)($plan['new']['home'] . '/');
                 $status = (int) $r['status'];
                 $body = (string) $r['body'];
-                $ok = $status >= 200 && $status < 400 && stripos($body, 'critical error') === false
-                    && stripos($body, 'Error establishing a database connection') === false;
+                $ok = self::looksHealthy($status, $body);
                 $c['health'] = ['ok' => $ok, 'status' => $status];
                 if (!$ok) {
-                    $warn(sprintf('The site did not load cleanly after the restore (HTTP %d).', $status)
+                    // first, because the page shows the first one, and never lost among many others
+                    array_unshift($c['warnings'], sprintf('The site did not load cleanly after the restore (HTTP %d).', $status)
                         . (isset($c['snapshot_id']) ? ' You can undo the restore from the Backups list.' : ''));
                 }
                 return $this->next('cleanup', $c);
@@ -157,18 +176,30 @@ final class RestoreJob implements Steppable
                     $this->importer()->dropOld($c['imp']);
                 }
                 if ($plan['scope'] !== 'db') {
-                    $this->files($plan)->cleanup();
+                    $this->files($c)->cleanup();
                 }
                 return ['state' => 'done', 'cursor' => ['plan' => ['backup_id' => $plan['backup_id']], 'progress' => ['phase' => 'done']],
                     'result' => ['backup_id' => $plan['backup_id'], 'snapshot_id' => $c['snapshot_id'] ?? null, 'migration' => $plan['migration'],
-                        'health' => $c['health'] ?? null, 'collations' => $c['imp']['collations'] ?? [], 'warnings' => $c['warnings']]];
+                        'health' => $c['health'] ?? null, 'collations' => $c['imp']['collations'] ?? [], 'warnings' => Warnings::all($c)]];
         }
         throw new \LogicException('unknown restore state ' . $state);
     }
 
+    /** A page that is empty or ends in an error of PHP is often sent as 200 all the same. */
+    public static function looksHealthy(int $status, string $body): bool
+    {
+        return $status >= 200 && $status < 400 && trim($body) !== ''
+            && preg_match('~critical error|Error establishing a database connection|(?:<b>|PHP )?(?:Fatal|Parse) error(?:</b>)?:\s~i', $body) !== 1;
+    }
+
+    private function snapshotJob(array $c): BackupJob
+    {
+        return new BackupJob($this->db, $this->store, $this->site, new Excludes([]), $this->keep, 67108864, Format::BLOCK_MAX, [$c['plan']['backup_id']]);
+    }
+
     private function snapshot(array $c, Budget $b): array
     {
-        $job = new BackupJob($this->db, $this->store, $this->site, new Excludes([]), $this->keep, 67108864, Format::BLOCK_MAX, [$c['plan']['backup_id']]);
+        $job = $this->snapshotJob($c);
         $r = $job->step($c['snap_state'] ?? 'queued', $c['snap'] ?? BackupJob::initialCursor('db', LocalStore::SNAPSHOT_LABEL), $b);
         if ($r['state'] === 'done') {
             $c['snapshot_id'] = $r['result']['backup_id'];
@@ -184,22 +215,38 @@ final class RestoreJob implements Steppable
         return ['state' => 'snapshot', 'cursor' => $c];
     }
 
-    private function abort(array $c): void
+    /**
+     * Nothing a restore staged may outlive it: the files are the backup's own PHP files, in the web root. The parts do
+     * not depend on each other, nor on the backup, which may be gone or the reason the restore failed. Tables that were
+     * already swapped stay as they are.
+     */
+    public function abort(array $c): void
     {
-        try {
-            $this->guard->remove();
-            $plan = $c['plan'];
-            if ($plan['scope'] !== 'files') {
-                $imp = $c['imp'] ?? $this->importer()->plan($this->manifest($plan), $plan['tables'], $plan['old']['prefix'], $plan['new']['prefix']);
-                if ($imp['swapped'] === null) {
-                    $this->importer()->dropShadows($imp);
+        $failed = null;
+        $parts = [function (): void { $this->guard->remove(); }];
+        if (isset($c['plan'])) {
+            $parts[] = function () use ($c): void { $this->staging()->remove(self::stagingName($c)); };
+            $parts[] = function () use ($c): void {
+                if (isset($c['snap'])) {
+                    $this->snapshotJob($c)->abort($c['snap']);
                 }
+            };
+            $parts[] = function () use ($c): void {
+                // a job's row can have come here with the database of another site: that site's tables are not ours to drop
+                if (isset($c['imp']) && !isset($c['imp']['swapped']) && $c['plan']['new']['prefix'] === $this->site->tablePrefix()) {
+                    $this->importer()->dropShadows($c['imp']);
+                }
+            };
+        }
+        foreach ($parts as $part) {
+            try {
+                $part();
+            } catch (\Throwable $e) {
+                $failed = $failed ?? $e;
             }
-            if ($c['plan']['scope'] !== 'db') {
-                $this->files($c['plan'])->cleanup();
-            }
-        } catch (\Throwable $ignored) {
-            // the original error is what the user needs to see
+        }
+        if ($failed !== null) {
+            throw $failed;
         }
     }
 
@@ -300,18 +347,28 @@ final class RestoreJob implements Steppable
         return new DbImporter($this->db, $this->reader());
     }
 
-    private function files(array $plan): FileRestorer
+    private function files(array $c): FileRestorer
     {
-        return new FileRestorer($this->site->absPath(), $this->site->contentDir() . '/dosya-restore-staging/' . $plan['backup_id'],
-            $this->manifest($plan), $this->reader(), RestorePlan::selector($plan), RestorePlan::protects($plan));
+        $plan = $c['plan'];
+        return new FileRestorer($this->site->absPath(), $this->staging()->dir(self::stagingName($c)),
+            $this->manifest($plan), $this->reader(), RestorePlan::selector($plan), RestorePlan::protects($plan), !$plan['migration']);
+    }
+
+    private function staging(): Staging
+    {
+        return new Staging($this->site->contentDir());
+    }
+
+    /** A restore that an earlier version began keeps its files in a folder named after the backup. */
+    private static function stagingName(array $c): string
+    {
+        return $c['staging'] ?? $c['plan']['backup_id'];
     }
 
     private function warner(array &$c): callable
     {
         return function (string $w) use (&$c): void {
-            if (count($c['warnings']) < 200) {
-                $c['warnings'][] = Text::utf8($w);
-            }
+            Warnings::add($c, $w);
         };
     }
 

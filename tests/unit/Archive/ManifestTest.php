@@ -45,7 +45,7 @@ final class ManifestTest extends TestCase
         $this->assertSame($m->toArray(), $back->toArray());
         $pub = $back->publicView();
         $this->assertSame([['b' => 'older', 'v' => 3]], $pub['refs']);
-        $this->assertSame(['full', ''], [$pub['scope'], $pub['label']]);
+        $this->assertSame(['files', ''], [$pub['scope'], $pub['label']], 'a backup that does not name its scope has the one it holds');
         $this->assertArrayNotHasKey('files', $pub);
     }
 

@@ -1,6 +1,7 @@
 <?php
 namespace Dosya\Backup\Tests\integration\Db;
 
+use Dosya\Backup\Db\MysqliConnection;
 use Dosya\Backup\Db\DbException;
 use Dosya\Backup\Db\MysqliDb;
 use Dosya\Backup\Db\Schema;
@@ -55,5 +56,29 @@ final class MysqliDbTest extends DbTestCase
         $this->assertSame('`a` > 9007199254740993', Schema::keysetWhere($this->db, $cols, ['a'], ['9007199254740993']));
         $this->assertSame("(`a` > 5 OR (`a` = 5 AND `b` > 'x\\'y'))", Schema::keysetWhere($this->db, $cols, ['a', 'b'], ['5', "x'y"]));
         $this->assertSame('', Schema::keysetWhere($this->db, $cols, ['a', 'b'], null));
+    }
+
+    public function testASharedConnectionGetsItsSessionBack(): void
+    {
+        $raw = \Closure::bind(function (): \mysqli { return $this->m; }, $this->db, MysqliConnection::class)();
+        $this->db->exec("SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES,NO_ENGINE_SUBSTITUTION', SESSION foreign_key_checks = 1, SESSION time_zone = '+03:00'");
+        $see = 'SELECT @@SESSION.sql_mode m, @@SESSION.foreign_key_checks f, @@SESSION.time_zone z';
+        $was = $this->db->rows($see);
+        $shared = new MysqliConnection($raw, $this->prefix, 'utf8mb4', false);
+        $this->assertSame($was, $this->db->rows($see), 'looking at the jobs changes nothing');
+        $odd = "a\\b'c\nd";
+        $this->assertSame($odd, $shared->value('SELECT ' . $shared->quote($odd)));
+        $inside = $shared->during(function () use ($shared, $see, $odd): array {
+            $this->assertSame($odd, $shared->value('SELECT ' . $shared->quote($odd)));
+            return $shared->during(function () use ($shared, $see): array { return $shared->rows($see); });
+        });
+        $this->assertEquals([['m' => 'NO_AUTO_VALUE_ON_ZERO', 'f' => '0', 'z' => '+00:00']], $inside);
+        $this->assertSame($was, $this->db->rows($see));
+        try {
+            $shared->during(function (): void { throw new \LogicException('x'); });
+            $this->fail('it goes through');
+        } catch (\LogicException $e) {
+            $this->assertSame($was, $this->db->rows($see));
+        }
     }
 }

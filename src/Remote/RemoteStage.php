@@ -22,6 +22,8 @@ final class RemoteStage
 {
     public const MANIFEST = 'manifest.json.gz';
     public const PUBLIC_MANIFEST = 'manifest.public.json';
+    /** The most backups GET /api/wp/sites/{id}/backups lists: an older one is not named, though it may still be stored. */
+    public const LIST_MAX = 200;
     /** The most refs POST /api/wp/backups/{id}/complete accepts. */
     public const MAX_REFS = 2000;
 

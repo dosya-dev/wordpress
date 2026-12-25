@@ -4,6 +4,7 @@ namespace Dosya\Backup\Scan;
 use Dosya\Backup\Archive\Format;
 use Dosya\Backup\Archive\PathCodec;
 use Dosya\Backup\Support\Budget;
+use Dosya\Backup\Support\PathGuard;
 use Dosya\Backup\Support\Text;
 
 final class FileScanner
@@ -30,6 +31,7 @@ final class FileScanner
         $warn = function (string $w) use ($rawWarn): void { $rawWarn(Text::utf8($w)); };
         $stack = $cursor['stack'];
         $listings = [];
+        $rootReal = null;
         $progressed = false;
         while ($stack) {
             if ($progressed && $budget->exhausted()) {
@@ -70,6 +72,11 @@ final class FileScanner
                     continue;
                 }
                 $emit($base + ['t' => Format::TYPE_SYMLINK, 's' => 0, 'l' => PathCodec::pack($target)]);
+                $real = @realpath($abs);
+                $rootReal = $rootReal ?? @realpath($this->root);
+                if ($real !== false && $rootReal !== false && !PathGuard::inside($real, $rootReal)) {
+                    $warn($rel . ' is a link to a place outside the site. The backup keeps the link, not the files behind it.');
+                }
             } elseif ($kind === 0040000) {
                 $emit($base + ['t' => Format::TYPE_DIR, 's' => 0]);
                 $stack[] = PathCodec::pack($rel) + ['n' => null];

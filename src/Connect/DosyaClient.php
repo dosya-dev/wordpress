@@ -13,9 +13,13 @@ final class DosyaClient
     private string $baseUrl;
     private ?string $siteKey;
     private string $userAgent;
+    /** @var callable|null */
+    private $onKeyAnswer;
 
-    public function __construct(HttpClient $http, string $baseUrl, ?string $siteKey, string $userAgent = 'dosya-backup/unknown (WordPress)')
+    /** @param callable|null $onKeyAnswer fn(bool $accepted): called when an answer shows whether dosya still accepts the site key */
+    public function __construct(HttpClient $http, string $baseUrl, ?string $siteKey, string $userAgent = 'dosya-backup/unknown (WordPress)', ?callable $onKeyAnswer = null)
     {
+        $this->onKeyAnswer = $onKeyAnswer;
         $this->http = $http;
         $this->baseUrl = rtrim($baseUrl, '/');
         $this->siteKey = $siteKey !== null && $siteKey !== '' ? $siteKey : null;
@@ -181,6 +185,13 @@ final class DosyaClient
                 $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
             } catch (\JsonException $e) {
                 $decoded = null;
+            }
+        }
+        if ($auth && $this->onKeyAnswer !== null) {
+            // only dosya's own refusals count: no other error, no network trouble and no page of a proxy ends a connection
+            $refused = is_array($decoded) && ($status === 401 || ($status === 409 && in_array('site_not_active', [$decoded['reason'] ?? null, $decoded['error'] ?? null], true)));
+            if ($refused || ($status >= 200 && $status < 300 && is_array($decoded))) {
+                ($this->onKeyAnswer)(!$refused);
             }
         }
         if ($status < 200 || $status >= 300) {

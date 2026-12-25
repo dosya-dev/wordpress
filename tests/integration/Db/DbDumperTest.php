@@ -33,7 +33,7 @@ final class DbDumperTest extends DbTestCase
 
     public function testRoundTripsAwkwardValues(): void
     {
-        $this->db->exec('CREATE TABLE ' . $this->t('posts') . " (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, title TEXT, body LONGTEXT, raw BLOB, d DATETIME NOT NULL DEFAULT '0000-00-00 00:00:00', g INT AS (id * 2) VIRTUAL) DEFAULT CHARSET=utf8mb4");
+        $this->db->exec('CREATE TABLE ' . $this->t('posts') . " (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, title TEXT, body LONGTEXT, raw BLOB, d DATETIME NOT NULL DEFAULT '0000-00-00 00:00:00', n INT NOT NULL DEFAULT 4, g INT AS (n * 2) VIRTUAL) DEFAULT CHARSET=utf8mb4");
         $vals = ["it's", "multi\nline\r\n\"quoted\" \\ back", 'ünïcödé 🎉', '', null];
         foreach ($vals as $i => $v) {
             $this->db->exec('INSERT INTO ' . $this->t('posts') . ' (id, title, body, raw) VALUES (' . ($i === 0 ? 0 : $i) . ', ' . $this->db->quote($v) . ', ' . $this->db->quote(str_repeat((string) $v, 3)) . ', ' . ($v === null ? 'NULL' : '0x' . bin2hex("\0\xff" . $v)) . ')');
@@ -44,16 +44,17 @@ final class DbDumperTest extends DbTestCase
         $this->assertSame(5, $m->meta['rows'][$this->prefix . 'posts']);
     }
 
-    /** Every statement the dumper writes from real server output passes the restore's grammar check (ct_t2yf). */
+    /** Every statement the dumper writes from real server output passes the restore's grammar check. */
     public function testRealDumpOutputPassesTheImportGrammar(): void
     {
         $this->db->exec('CREATE TABLE ' . $this->t('posts') . " (ID BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, post_title TEXT COLLATE utf8mb4_unicode_ci COMMENT 'it''s a (title)',"
             . " post_content LONGTEXT, raw BLOB, price DECIMAL(10,2) DEFAULT '1.50', f DOUBLE, d DATETIME NOT NULL DEFAULT '0000-00-00 00:00:00',"
             . " ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, j JSON, e ENUM('a','b''c') DEFAULT 'a', bits BIT(8),"
-            . " g INT AS (ID * 2) VIRTUAL, s VARCHAR(20) AS (LEFT(post_title, 5)) STORED,"
+            . " g INT AS (bits + 1) VIRTUAL, s VARCHAR(20) AS (LEFT(post_title, 5)) STORED,"
             . " UNIQUE KEY u (post_title(100)), FULLTEXT KEY ft (post_content), CONSTRAINT ck CHECK (f > -1e20 AND e <> 'zz'))"
             . " ENGINE=InnoDB AUTO_INCREMENT=5 DEFAULT CHARSET=utf8mb4 ROW_FORMAT=DYNAMIC COMMENT='posts ) SELECT * FROM wp_users'");
-        $this->db->exec('CREATE TABLE ' . $this->t('aria') . ' (id INT PRIMARY KEY, v VARCHAR(5)) ENGINE=Aria PAGE_CHECKSUM=1 TRANSACTIONAL=1 DEFAULT CHARSET=latin1');
+        $aria = stripos($this->db->serverVersion(), 'mariadb') !== false;
+        $aria && $this->db->exec('CREATE TABLE ' . $this->t('aria') . ' (id INT PRIMARY KEY, v VARCHAR(5)) ENGINE=Aria PAGE_CHECKSUM=1 TRANSACTIONAL=1 DEFAULT CHARSET=latin1');
         $this->db->exec('CREATE TABLE ' . $this->t('isam') . ' (id INT, v VARCHAR(5)) ENGINE=MyISAM CHECKSUM=1 DELAY_KEY_WRITE=1 MAX_ROWS=100 PACK_KEYS=1');
         $this->db->exec('CREATE TABLE ' . $this->t('parts') . " (id INT NOT NULL, c CHAR(1)) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10) COMMENT = 'p', PARTITION p1 VALUES LESS THAN MAXVALUE)");
         $vals = ["it's", "multi\nline\r\n\"quoted\" \\ back \x1a", 'ünïcödé 🎉', '', null];
@@ -61,12 +62,13 @@ final class DbDumperTest extends DbTestCase
             $this->db->exec('INSERT INTO ' . $this->t('posts') . ' (ID, post_title, post_content, raw, f, j, bits) VALUES (' . $i . ', ' . $this->db->quote($v === null ? null : $v . $i)
                 . ', ' . $this->db->quote($v) . ', ' . ($v === null ? 'NULL' : '0x' . bin2hex("\0\xff'" . $v)) . ", -1.5e10, '{\"a\":[1,\"x y\"]}', b'10100101')");
         }
-        foreach ([$this->t('aria'), $this->t('isam'), $this->t('parts')] as $i => $t) {
+        foreach (array_slice([$this->t('aria'), $this->t('isam'), $this->t('parts')], $aria ? 0 : 1) as $t) {
             $this->db->exec("INSERT INTO $t VALUES (1, 'x'), (-20, NULL), (30, '\\\\')");
         }
         [$m, $r] = Fixture::dump($this->db, $this->dir, 2);
         $seen = 0;
-        foreach (['posts', 'aria', 'isam', 'parts'] as $name) {
+        $names = array_diff(['posts', 'aria', 'isam', 'parts'], $aria ? [] : ['aria']);
+        foreach ($names as $name) {
             $t = $m->tables[$this->prefix . $name];
             DbImporter::ddlStatements($r->readAll($t['schema']), 'table', $name);
             foreach ($t['parts'] as $loc) {
@@ -76,7 +78,7 @@ final class DbDumperTest extends DbTestCase
                 }
             }
         }
-        $this->assertGreaterThanOrEqual(4, $seen);
+        $this->assertGreaterThanOrEqual(count($names), $seen);
     }
 
     public function testBigintPrimaryKeyAbove2pow53(): void
@@ -149,6 +151,24 @@ final class DbDumperTest extends DbTestCase
         $this->assertArrayNotHasKey($this->prefix . 'v', $m->tables);
         $this->db->exec('DROP TRIGGER ' . $this->t('trg'));
     }
+
+    /** Only the words at the start say who made a view or a trigger. The same words in a text belong to the owner. */
+    public function testATextThatLooksLikeADefinerStaysInAViewAndATrigger(): void
+    {
+        $text = "'SET DEFINER=root@localhost'";
+        $this->db->exec('CREATE TABLE ' . $this->t('a') . ' (id INT PRIMARY KEY, n VARCHAR(50))');
+        $this->db->exec('CREATE VIEW ' . $this->t('v') . ' AS SELECT id FROM ' . $this->t('a') . " WHERE n <> $text");
+        $this->db->exec('CREATE TRIGGER ' . $this->t('trg') . ' BEFORE INSERT ON ' . $this->t('a') . " FOR EACH ROW SET NEW.n = $text");
+        [$m, $r] = Fixture::dump($this->db, $this->dir);
+        $this->db->exec('DROP TRIGGER ' . $this->t('trg'));
+        $view = $r->readAll($m->views[$this->prefix . 'v']);
+        $trig = $r->readAll($m->triggers[$this->prefix . 'trg']);
+        $this->assertStringStartsWith('CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW ', $view);
+        $this->assertStringContainsString($text, $view);
+        $this->assertStringStartsWith('CREATE TRIGGER ', $trig);
+        $this->assertStringContainsString("SET NEW.n = $text", $trig);
+    }
+
     public function testBinaryPrimaryKeyRoundTripsAcrossSteps(): void
     {
         $this->db->exec('CREATE TABLE ' . $this->t('bin') . ' (k BINARY(16) PRIMARY KEY, v INT)');

@@ -82,7 +82,7 @@ final class RestorePlanTest extends TestCase
     }
 
     /**
-     * ct_9EQcP49JuaICozePG1Rkp: an archive naming another install's tables (b_posts next to ours on a
+     * An archive naming another install's tables (b_posts next to ours on a
      * shared database) is refused when the restore is requested, before a job, snapshot or file exists.
      */
     public function testArchiveNamingAnotherInstallsTablesIsRefusedAtTheRequest(): void
@@ -122,5 +122,15 @@ final class RestorePlanTest extends TestCase
         $this->assertFalse($plan['snapshot']);
         $db = RestorePlan::selector(RestorePlan::build($this->manifest(), $this->site('http://old.test'), ['scope' => 'db']));
         $this->assertFalse($db('index.php', Format::TYPE_FILE));
+    }
+
+    public function testAPathThatDiffersInCaseIsAnotherSite(): void
+    {
+        $m = $this->manifest();
+        $m->meta['site']['home'] = $m->meta['site']['siteurl'] = 'http://Old.test/Blog';
+        $this->assertFalse(RestorePlan::build($m, $this->site('HTTP://old.test/Blog'), [])['migration'], 'the host does not know case');
+        $moved = RestorePlan::build($m, $this->site('http://old.test/blog'), []);
+        $this->assertTrue($moved['migration']);
+        $this->assertSame('http://old.test/blog', $moved['pairs']['http://Old.test/Blog']);
     }
 }

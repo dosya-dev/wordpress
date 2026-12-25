@@ -14,6 +14,7 @@ final class Connector
     public const TRANSIENT = 'dosya_backup_connect';
     public const FINGERPRINT_OPTION = 'dosya_backup_fingerprint';
     private const TTL = 900;
+    private const PENDING_MAX = 5;
 
     /** Pure and WordPress-free: every value is rawurlencoded. @param array<string,string> $params */
     public static function buildRedirect(string $webBase, array $params): string
@@ -25,12 +26,36 @@ final class Connector
         return rtrim($webBase, '/') . '/connect/wordpress?' . implode('&', $parts);
     }
 
+    /**
+     * The connects that wait for an answer, by state: somebody who starts in two tabs may finish in either.
+     *
+     * @param array<string,array{verifier:string,started:int}> $pending
+     * @return array<string,array{verifier:string,started:int}>
+     */
+    public static function withPending(array $pending, string $state, string $verifier, int $now): array
+    {
+        $pending = self::alive($pending, $now);
+        $pending[$state] = ['verifier' => $verifier, 'started' => $now];
+        return array_slice($pending, -self::PENDING_MAX, null, true);
+    }
+
+    /**
+     * @param mixed $saved
+     * @return array<string,array{verifier:string,started:int}>
+     */
+    public static function alive($saved, int $now): array
+    {
+        return array_filter(is_array($saved) ? $saved : [], static function ($p) use ($now): bool {
+            return is_array($p) && isset($p['verifier'], $p['started']) && (int) $p['started'] > $now - self::TTL;
+        });
+    }
+
     /** Stores the PKCE pair for 15 minutes and returns the consent page URL. */
     public function begin(): string
     {
         $verifier = Pkce::verifier();
         $state = Pkce::state();
-        self::setTransient(['verifier' => $verifier, 'state' => $state, 'started' => time()]);
+        self::savePending(self::withPending(self::pending(), $state, $verifier, time()));
 
         $siteUrl = untrailingslashit(site_url());
         $scheme = (string) wp_parse_url($siteUrl, PHP_URL_SCHEME);
@@ -56,24 +81,27 @@ final class Connector
     /** @throws ConnectException */
     public function complete(string $code, string $state): Connection
     {
-        $pending = self::getTransient();
-        if (!is_array($pending) || !isset($pending['verifier'], $pending['state'])) {
+        $pending = self::pending();
+        if ($pending === []) {
             throw new ConnectException(__('This connect link expired or was already used. Start again.', 'dosya-backup-restore-migration'), 'expired');
         }
-        if ($state === '' || !hash_equals((string) $pending['state'], $state)) {
+        if (!isset($pending[$state])) {
             throw new ConnectException(__('This connect link does not match the request this site started. Start again.', 'dosya-backup-restore-migration'), 'state');
         }
         // single use: a replayed callback finds nothing
-        self::deleteTransient();
-        return $this->exchange($code, (string) $pending['verifier']);
+        $verifier = (string) $pending[$state]['verifier'];
+        unset($pending[$state]);
+        self::savePending($pending);
+        return $this->exchange($code, $verifier);
     }
 
     /** Drops the pending connect when `$state` is the one this site started (the user cancelled on dosya). */
     public function abort(string $state): void
     {
-        $pending = self::getTransient();
-        if (is_array($pending) && isset($pending['state']) && $state !== '' && hash_equals((string) $pending['state'], $state)) {
-            self::deleteTransient();
+        $pending = self::pending();
+        if (isset($pending[$state])) {
+            unset($pending[$state]);
+            self::savePending($pending);
         }
     }
 
@@ -112,7 +140,7 @@ final class Connector
             }
         }
         (new SiteKeyStore())->clear();
-        self::deleteTransient();
+        self::savePending([]);
     }
 
     /** Best effort, while the key still works: the running backup's open upload session is aborted. */
@@ -193,20 +221,19 @@ final class Connector
         return $out === '' ? 'WordPress site' : $out;
     }
 
-    /** @param array<string,mixed> $v */
-    private static function setTransient(array $v): void
+    /** @param array<string,array{verifier:string,started:int}> $v */
+    private static function savePending(array $v): void
     {
+        if ($v === []) {
+            is_multisite() ? delete_site_transient(self::TRANSIENT) : delete_transient(self::TRANSIENT);
+            return;
+        }
         is_multisite() ? set_site_transient(self::TRANSIENT, $v, self::TTL) : set_transient(self::TRANSIENT, $v, self::TTL);
     }
 
-    /** @return mixed */
-    private static function getTransient()
+    /** @return array<string,array{verifier:string,started:int}> */
+    private static function pending(): array
     {
-        return is_multisite() ? get_site_transient(self::TRANSIENT) : get_transient(self::TRANSIENT);
-    }
-
-    private static function deleteTransient(): void
-    {
-        is_multisite() ? delete_site_transient(self::TRANSIENT) : delete_transient(self::TRANSIENT);
+        return self::alive(is_multisite() ? get_site_transient(self::TRANSIENT) : get_transient(self::TRANSIENT), time());
     }
 }

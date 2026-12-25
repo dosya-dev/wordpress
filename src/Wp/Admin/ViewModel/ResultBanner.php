@@ -55,15 +55,19 @@ final class ResultBanner
             /* translators: %s: backup size such as 1.2 GB. */
             $text = sprintf($t('Backup complete, %s, on this server.'), $size);
         }
-        $tone = 'success';
+        return self::withWarnings($text, $r, $t) + ['action' => null];
+    }
+
+    /** @return array{tone:string,text:string} */
+    private static function withWarnings(string $text, array $r, callable $t): array
+    {
         $w = isset($r['warnings']) && is_array($r['warnings']) ? array_values($r['warnings']) : [];
-        if ($w !== []) {
-            $tone = 'caution';
-            $n = count($w);
-            /* translators: 1: number of warnings, 2: the first warning. */
-            $text = sprintf($t('%1$s %2$s'), $text, sprintf($n === 1 ? $t('With %1$d warning: %2$s') : $t('With %1$d warnings: %2$s'), $n, self::clean((string) $w[0])));
+        if ($w === []) {
+            return ['tone' => 'success', 'text' => $text];
         }
-        return ['tone' => $tone, 'text' => $text, 'action' => null];
+        $n = count($w);
+        /* translators: 1: number of warnings, 2: the first warning. */
+        return ['tone' => 'caution', 'text' => sprintf($t('%1$s %2$s'), $text, sprintf($n === 1 ? $t('With %1$d warning: %2$s') : $t('With %1$d warnings: %2$s'), $n, self::clean((string) $w[0])))];
     }
 
     /**
@@ -74,12 +78,13 @@ final class ResultBanner
     {
         $now = (int) ($ctx['now'] ?? 0);
         $when = Format::when((int) ($ctx['backup_created'] ?? $now), $now, (string) ($ctx['tz'] ?? 'UTC'), $t, false);
-        /* translators: %s: date and time of the restored backup. */
-        $text = sprintf($t('Site restored to %s. Links checked, cache cleared, maintenance page removed.'), $when);
+        $text = isset($r['health']['ok']) && !$r['health']['ok']
+            /* translators: %s: date and time of the restored backup. */
+            ? sprintf($t('Site restored to %s.'), $when)
+            /* translators: %s: date and time of the restored backup. */
+            : sprintf($t('Site restored to %s. Links checked, cache cleared, maintenance page removed.'), $when);
         $snap = isset($r['snapshot_id']) && is_string($r['snapshot_id']) && $r['snapshot_id'] !== '' ? $r['snapshot_id'] : null;
-        return [
-            'tone' => 'success',
-            'text' => $text,
+        return self::withWarnings($text, $r, $t) + [
             'action' => $snap !== null ? ['label' => $t('Undo this restore'), 'kind' => 'undo', 'id' => $snap] : null,
         ];
     }

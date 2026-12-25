@@ -70,13 +70,24 @@
     return e;
   }
 
+  var STEP_TIMEOUT = 120000; // a step ends itself long before; the job goes on, and the next request finds it
+  var REQUEST_TIMEOUT = 600000; // checking a large backup takes a while
+
   function api(action, fields, file) {
     var body = new FormData();
     body.append('action', 'dosya_' + action);
     body.append('nonce', cfg.nonce);
     Object.keys(fields || {}).forEach(function (k) { body.append(k, fields[k]); });
     if (file) { body.append('chunk', file, 'chunk'); }
-    return fetch(cfg.ajaxUrl, { method: 'POST', credentials: 'same-origin', body: body })
+    var options = { method: 'POST', credentials: 'same-origin', body: body };
+    var timer = null;
+    if (window.AbortController) {
+      // without it an answer that never comes would leave the page waiting for good
+      var control = new window.AbortController();
+      options.signal = control.signal;
+      timer = setTimeout(function () { control.abort(); }, action === 'step' ? STEP_TIMEOUT : REQUEST_TIMEOUT);
+    }
+    var request = fetch(cfg.ajaxUrl, options)
       .then(function (r) {
         return r.text().then(function (text) {
           var j;
@@ -88,10 +99,17 @@
           try { j = JSON.parse(text); } catch (e) { throw new Error('SESSION_EXPIRED'); }
           // -1 / 0 are what admin-ajax.php answers for a stale nonce or a logged-out user; 401 is our own stale-nonce answer
           if (!j || j === -1 || j === 0 || r.status === 401) { throw new Error('SESSION_EXPIRED'); }
-          if (!j.success) { throw new Error((j.data && j.data.message) || i18n('request_failed')); }
+          if (!j.success) {
+            var refused = new Error((j.data && j.data.message) || i18n('request_failed'));
+            refused.code = (j.data && j.data.code) || '';
+            throw refused;
+          }
           return j.data;
         }, function () { throw networkError(); });
       }, function () { throw networkError(); });
+    var over = function () { clearTimeout(timer); };
+    request.then(over, over);
+    return request;
   }
 
   /* The message to show for a failed request. */
@@ -284,7 +302,8 @@
     pre.textContent = lines.join('\n');
   }
 
-  var RESULT_KEY = 'dosyaBackupResult';
+  // the sites of a network in folders share one origin, and so this storage
+  var RESULT_KEY = 'dosyaBackupResult:' + cfg.ajaxUrl;
   var RESULT_TTL = 60000;
 
   function hideResult() {

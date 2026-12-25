@@ -44,7 +44,7 @@ final class RestoreJobTest extends DbTestCase
         }
         Fs::ensureDir($this->rootB . '/wp-content');
         $this->target = 'u' . bin2hex(random_bytes(3)) . '_';
-        $this->tdb = new MysqliDb((string) getenv('DOSYA_TEST_DB_HOST'), (string) getenv('DOSYA_TEST_DB_USER'), (string) getenv('DOSYA_TEST_DB_PASS'), (string) getenv('DOSYA_TEST_DB_NAME'), $this->target);
+        $this->tdb = $this->connect($this->target);
         $this->wpTables($this->db, ['siteurl' => 'http://a.test', 'home' => 'http://a.test', 'active_plugins' => serialize(['akismet/akismet.php']),
             'dosya_backup_settings' => 'A-SETTINGS', 'dosya_backup_site_key' => 'SOURCE-KEY'], 3);
         $this->wpTables($this->tdb, ['siteurl' => 'https://b.test', 'home' => 'https://b.test', 'active_plugins' => serialize(['dosya-backup-restore-migration/dosya-backup.php']),
@@ -106,6 +106,21 @@ final class RestoreJobTest extends DbTestCase
         $this->fail('job did not finish');
     }
 
+    /** Steps the job until it is about to run $stop; the cursor as it was saved for that step. */
+    private function until(Steppable $job, array $cursor, string $stop): array
+    {
+        $state = 'queued';
+        $tick = 0.0;
+        for ($i = 0; $i < 5000 && $state !== $stop; $i++) {
+            $clock = function () use (&$tick): float { $tick += 1.0; return $tick; };
+            $r = $job->step($state, $cursor, new Budget(3.5, 0, $clock));
+            $cursor = json_decode(json_encode($r['cursor'], JSON_THROW_ON_ERROR), true);
+            $state = $r['state'];
+        }
+        $this->assertSame($stop, $state);
+        return $cursor;
+    }
+
     private function restoreJob(int $status = 200): RestoreJob
     {
         return new RestoreJob($this->tdb, $this->store, $this->siteB(), $this->guardB(), function (string $url) use ($status): array {
@@ -162,7 +177,7 @@ final class RestoreJobTest extends DbTestCase
     public function testViewsRestoreAndTriggersAreSkippedWithAWarning(): void
     {
         // A view file must be one CREATE VIEW, and real MySQL output passes.
-        // Triggers are never restored (ct_t2yf): their body is SQL from the
+        // Triggers are never restored: their body is SQL from the
         // backup file that would run on every write, the restore's own included.
         $src = $this->db->ident($this->prefix . 'pv');
         $this->db->exec("CREATE VIEW $src AS SELECT ID FROM " . $this->db->ident($this->prefix . 'posts'));
@@ -269,6 +284,33 @@ final class RestoreJobTest extends DbTestCase
         $this->assertNull($this->opt('dosya_backup_site_key'));
         $this->assertContains('dosya-backup-restore-migration/dosya-backup.php', unserialize((string) $this->opt('active_plugins')));
         $this->assertSame([], $this->tdb->rows("SHOW TABLES LIKE 'dosya\\_%'"));
+    }
+
+    /** The rename was the last thing the process did, so the foreign keys and the views were still to be made. */
+    public function testKeysAndViewsAreMadeWhenTheProcessDiedRightAfterTheSwap(): void
+    {
+        $this->db->exec('CREATE TABLE ' . $this->db->ident($this->prefix . 'notes') . ' (id INT NOT NULL PRIMARY KEY, post BIGINT UNSIGNED NULL, KEY post (post), CONSTRAINT '
+            . $this->db->ident($this->prefix . 'notes_post') . ' FOREIGN KEY (post) REFERENCES ' . $this->db->ident($this->prefix . 'posts') . ' (ID)) ENGINE=InnoDB');
+        $this->db->exec('CREATE VIEW ' . $this->db->ident($this->prefix . 'pv') . ' AS SELECT ID FROM ' . $this->db->ident($this->prefix . 'posts'));
+        $view = $this->tdb->ident($this->target . 'pv');
+        $notes = $this->tdb->ident($this->target . 'notes');
+        try {
+            $id = $this->backupA();
+            $job = $this->restoreJob();
+            $cursor = $this->until($job, RestoreJob::initialCursor(RestorePlan::build($this->store->load($id), $this->siteB(), [])), 'db_swap');
+            $this->assertSame('finalize', $job->step('db_swap', $cursor, Budget::unlimited())['state']);
+            $this->tdb->exec("ALTER TABLE $notes DROP FOREIGN KEY " . $this->tdb->ident($this->target . 'notes_post'));
+            $this->tdb->exec("DROP VIEW $view");
+
+            $again = $job->step('db_swap', $cursor, Budget::unlimited());
+            $this->assertSame('finalize', $again['state']);
+            $this->assertSame([], $again['cursor']['warnings']);
+            $this->assertStringContainsString('CONSTRAINT `' . $this->target . 'notes_post` FOREIGN KEY (`post`) REFERENCES `' . $this->target . 'posts` (`ID`)',
+                (string) array_values($this->tdb->rows("SHOW CREATE TABLE $notes")[0])[1]);
+            $this->assertSame('3', (string) $this->tdb->value("SELECT COUNT(*) FROM $view"));
+        } finally {
+            $this->tdb->exec("DROP VIEW IF EXISTS $view");
+        }
     }
 
     public function testSnapshotHonoursRetention(): void

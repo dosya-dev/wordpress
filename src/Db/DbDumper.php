@@ -10,9 +10,16 @@ final class DbDumper
 {
     public const STMT_END = "\n-- dosya:end\n";
     public const TABLE_TOKEN = '__DOSYA_TABLE__';
+    public const REFUSED_TABLE = 'The definition of the table %s has a part that a restore does not accept from a backup file. The table is in this backup, but a restore of the whole database would stop at it before anything changes. Restore the other tables by name then, or change this table and make a new backup.';
     private const PART_TARGET = 4194304;
     private const STMT_TARGET = 1048576;
-    private const DEFINER_RE = '/\sDEFINER\s*=\s*(`[^`]*`|\'[^\']*\'|[^\s@]+)@(`[^`]*`|\'[^\']*\'|\S+)/i';
+    private const DEFINER_NAME = '(?:`(?:[^`]|``)*+`|\'[^\']*+\'|[^\s@`\']++)';
+
+    /** The definer in the head of a view or a trigger. What looks like one further on is a text. A role of MariaDB has no host. */
+    private const DEFINER_RE = '/^(CREATE\s+(?:OR\s+REPLACE\s+)?(?:ALGORITHM\s*=\s*\w+\s+)?)DEFINER\s*=\s*' . self::DEFINER_NAME . '(?:@' . self::DEFINER_NAME . ')?\s+/i';
+
+    /** Says which view and what it reads or calls. */
+    public const FOREIGN_VIEW = 'The view %s %s, which does not belong to this site. The backup holds the view, but a restore will leave it out.';
 
     private Db $db;
     private int $batch;
@@ -38,7 +45,8 @@ final class DbDumper
             'offset' => 0, 'part' => 0, 'batch' => $this->batch, 'rows' => [], 'extras' => false, 'done' => false];
     }
 
-    public function step(array $c, Budget $b, ArchiveOut $out): array
+    /** @param callable|null $warn is told about a table that a restore would refuse */
+    public function step(array $c, Budget $b, ArchiveOut $out, ?callable $warn = null): array
     {
         $progressed = false;
         while ($c['i'] < count($c['tables'])) {
@@ -48,7 +56,7 @@ final class DbDumper
             $progressed = true;
             $t = $c['tables'][$c['i']];
             if ($c['stage'] === 'schema') {
-                $this->dumpSchema($t, $out);
+                $this->dumpSchema($t, $out, $warn);
                 $c['batch'] = $this->batchFor($t);
                 $c['stage'] = 'rows';
                 $c['rows'][$t] = 0;
@@ -63,7 +71,7 @@ final class DbDumper
             }
         }
         if (!$c['extras']) {
-            $this->dumpExtras($c, $out);
+            $this->dumpExtras($c, $out, $warn);
             $c['extras'] = true;
         }
         $c['done'] = true;
@@ -82,17 +90,45 @@ final class DbDumper
         return $out;
     }
 
-    private function dumpSchema(string $t, ArchiveOut $out): void
+    /** The definition of a table as a backup holds it, with the token in place of its name. */
+    public static function tableDefinition(Db $db, string $t): string
     {
-        $row = $this->db->rows('SHOW CREATE TABLE ' . $this->db->ident($t))[0];
+        $row = $db->rows('SHOW CREATE TABLE ' . $db->ident($t))[0];
         $ddl = (string) ($row['Create Table'] ?? array_values($row)[1]);
-        $head = 'CREATE TABLE ' . $this->db->ident($t);
+        $head = 'CREATE TABLE ' . $db->ident($t);
         if (strncmp($ddl, $head, strlen($head)) !== 0) {
             throw new DbException('unexpected CREATE TABLE output for ' . $t);
         }
+        return 'CREATE TABLE `' . self::TABLE_TOKEN . '`' . substr($ddl, strlen($head));
+    }
+
+    /** The definition of a view as a backup holds it, without the name of the database and without its DEFINER. */
+    public static function viewDefinition(Db $db, string $v): string
+    {
+        $row = $db->rows('SHOW CREATE VIEW ' . $db->ident($v))[0];
+        // the definer goes first: the database user often has the name of the database
+        return DumpGrammar::withoutDatabase(self::withoutDefiner((string) ($row['Create View'] ?? array_values($row)[1])), (string) $db->value('SELECT DATABASE()'));
+    }
+
+    private static function withoutDefiner(string $ddl): string
+    {
+        return (string) preg_replace(self::DEFINER_RE, '$1', $ddl);
+    }
+
+    private function dumpSchema(string $t, ArchiveOut $out, ?callable $warn): void
+    {
+        $sql = self::tableDefinition($this->db, $t) . self::STMT_END;
         $out->beginEntry(Format::TYPE_DB_SCHEMA, 'db/' . $t . '/schema.sql', 0644, time(), true);
-        $out->write('CREATE TABLE `' . self::TABLE_TOKEN . '`' . substr($ddl, strlen($head)) . self::STMT_END);
+        $out->write($sql);
         $out->endEntry();
+        if ($warn === null) {
+            return;
+        }
+        try {
+            DbImporter::ddlStatements($sql, 'table', $t, $this->db->charset());
+        } catch (DbException $e) {
+            $warn(sprintf(self::REFUSED_TABLE, $t));
+        }
     }
 
     private function dumpRows(string $t, array &$c, Budget $b, ArchiveOut $out): bool
@@ -156,7 +192,7 @@ final class DbDumper
 
     private function batchSql(string $t, array $cols, array $pk, array $c): string
     {
-        $sql = 'SELECT ' . implode(',', array_map(function (array $col): string { return $this->db->ident($col['name']); }, $cols))
+        $sql = 'SELECT ' . implode(',', array_map(function (array $col): string { return Schema::read($this->db, $col); }, $cols))
             . ' FROM ' . $this->db->ident($t);
         $where = [];
         if (preg_match('/^' . preg_quote($this->db->prefix(), '/') . '(\d+_)?options$/', $t) === 1) {
@@ -185,13 +221,18 @@ final class DbDumper
         return (int) max(min(10, $this->batch), min($this->batch, intdiv(4194304, $avg)));
     }
 
-    private function dumpExtras(array $c, ArchiveOut $out): void
+    private function dumpExtras(array $c, ArchiveOut $out, ?callable $warn): void
     {
-        $dbQualifier = $this->db->ident((string) $this->db->value('SELECT DATABASE()')) . '.';
         foreach ($c['views'] as $v) {
-            $row = $this->db->rows('SHOW CREATE VIEW ' . $this->db->ident($v))[0];
-            $ddl = str_replace($dbQualifier, '', (string) ($row['Create View'] ?? array_values($row)[1]));
+            $ddl = self::viewDefinition($this->db, $v);
             $this->writeDdl('db/_views/' . $v . '.sql', $ddl, $out);
+            $reads = $warn === null ? null : ViewReads::of($ddl);
+            $other = $reads === null ? null : DbImporter::readsOther($reads, $this->db->prefix(), function (string $t): bool {
+                return $this->db->value('SHOW TABLES LIKE ' . $this->db->quote(Escape::like($t))) !== null;
+            });
+            if ($other !== null) {
+                $warn(sprintf(self::FOREIGN_VIEW, $v, $other));
+            }
         }
         $tables = array_flip($c['tables']);
         foreach ($this->db->rows('SHOW TRIGGERS') as $tr) {
@@ -206,7 +247,7 @@ final class DbDumper
     private function writeDdl(string $path, string $ddl, ArchiveOut $out): void
     {
         $out->beginEntry(Format::TYPE_DB_SCHEMA, $path, 0644, time(), true);
-        $out->write((string) preg_replace(self::DEFINER_RE, '', $ddl) . self::STMT_END);
+        $out->write(self::withoutDefiner($ddl) . self::STMT_END);
         $out->endEntry();
     }
 

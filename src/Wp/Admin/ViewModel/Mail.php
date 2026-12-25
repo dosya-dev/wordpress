@@ -4,13 +4,14 @@ namespace Dosya\Backup\Wp\Admin\ViewModel;
 /**
  * Subject and plain-text body for the email sent once when a backup job ends. Pure: no WordPress calls.
  *
- * $status: kind, state, error (?string), result (?array: size, remote, locked_until).
+ * $status: kind, state, error (?string), result (?array: size, remote, locked_until, warnings).
  * $ctx: site_name, admin_url, last_good (?array created_text, stored_phrase), email_fail, email_ok, now, tz.
  * Returns ['subject' => string, 'body' => string], or null when no mail applies. Restores never send mail.
  */
 final class Mail
 {
     private const CAUSE_MAX = 120;
+    private const WARNINGS_MAX = 10;
 
     /** @return array{subject:string,body:string}|null */
     public static function build(array $status, array $ctx, callable $t): ?array
@@ -68,10 +69,24 @@ final class Mail
                 /* translators: %s: date and time until which the stored copy cannot be deleted. */
                 $lines[] = sprintf($t('It is protected from deletion until %s.'), $when);
             }
+            $w = isset($r['warnings']) && is_array($r['warnings']) ? array_values($r['warnings']) : [];
+            $n = count($w);
+            if ($n > 0) {
+                $lines[] = '';
+                /* translators: %d: number of warnings. */
+                $lines[] = sprintf($n === 1 ? $t('It has %d warning:') : $t('It has %d warnings:'), $n);
+                foreach (array_slice($w, 0, self::WARNINGS_MAX) as $one) {
+                    $lines[] = '- ' . trim(preg_replace('/\s+/', ' ', (string) $one) ?? '');
+                }
+                if ($n > self::WARNINGS_MAX) {
+                    /* translators: %d: number of warnings that are not listed. */
+                    $lines[] = sprintf($t('And %d more.'), $n - self::WARNINGS_MAX);
+                }
+            }
             $lines[] = '';
             $lines[] = $url;
             /* translators: %s: site name. */
-            return ['subject' => sprintf($t('[%s] Backup complete'), $site), 'body' => implode("\n", $lines) . "\n"];
+            return ['subject' => sprintf($n > 0 ? $t('[%s] Backup complete, with warnings') : $t('[%s] Backup complete'), $site), 'body' => implode("\n", $lines) . "\n"];
         }
 
         return null;

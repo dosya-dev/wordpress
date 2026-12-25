@@ -17,7 +17,7 @@ final class SerializedReplace
         $body = substr($value, 0, $end);
         $tail = substr($value, $end);
         if (preg_match(self::LOOKS_SERIALIZED, $body) !== 1) {
-            return strtr($value, $pairs);
+            return self::text($value, $pairs);
         }
         try {
             $pos = 0;
@@ -29,7 +29,28 @@ final class SerializedReplace
             // Fall through: not a whole serialized value.
         }
         // A bare scalar token followed by text (e.g. "N; http://a.com") is plain text.
-        return preg_match('/^(?:N;|[bid]:)/', $body) === 1 ? strtr($value, $pairs) : $value;
+        return preg_match('/^(?:N;|[bid]:)/', $body) === 1 ? self::text($value, $pairs) : $value;
+    }
+
+    /**
+     * strtr(), but an address or folder is only replaced where it ends: with https://a.com/blog that is not in
+     * https://a.com/blog-archive, nor with https://a.com in https://a.com.au or on another port of the host.
+     */
+    private static function text(string $value, array $pairs): string
+    {
+        static $made = [];
+        $id = md5(serialize($pairs));
+        if (!isset($made[$id])) {
+            $keys = array_map('strval', array_keys($pairs));
+            usort($keys, function (string $a, string $b): int { return strlen($b) <=> strlen($a); });
+            $alt = array_map(function (string $k): string {
+                // a folder must start there too: /srv/a is not part of /backup/srv/a
+                return (preg_match('#^(?:/(?!/)|[A-Za-z]:[/\\\\])#', $k) === 1 ? '(?<![A-Za-z0-9_.-])' : '') . preg_quote($k, '~');
+            }, $keys);
+            $made = [$id => '~(?:' . implode('|', $alt) . ')(?![A-Za-z0-9_-]|\.[A-Za-z0-9]|(?::|%3A)[0-9]|%[89A-F][0-9A-F])~'];
+        }
+        $out = preg_replace_callback($made[$id], function (array $m) use ($pairs): string { return (string) $pairs[$m[0]]; }, $value);
+        return $out ?? strtr($value, $pairs);
     }
 
     private static function walk(string $s, int &$p, array $pairs): string

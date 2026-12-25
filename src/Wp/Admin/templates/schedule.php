@@ -74,7 +74,7 @@ defined('ABSPATH') || exit;
             <td>
                 <details id="dosya-excludes">
                     <summary><?php esc_html_e('Advanced: exclude folders and files', 'dosya-backup-restore-migration'); ?></summary>
-                    <p><label for="dosya-set-excludes"><?php esc_html_e('One pattern per line. Defaults already skip caches, logs and other backup plugins\' folders.', 'dosya-backup-restore-migration'); ?></label></p>
+                    <p><label for="dosya-set-excludes"><?php esc_html_e('One pattern per line, counted from the WordPress folder. Defaults already skip caches, log files over 10 MB and other backup plugins\' folders.', 'dosya-backup-restore-migration'); ?></label></p>
                     <textarea id="dosya-set-excludes" rows="5" class="large-text code" data-dosya="set-excludes"><?php echo esc_textarea($vm['excludes']); ?></textarea>
                     <ul class="dosya-defaults">
                         <?php foreach ($vm['default_excludes'] as $dosya_backup_glob) : ?>

@@ -9,12 +9,47 @@ class MysqliConnection implements Db
     private string $prefix;
     private string $charset;
 
-    public function __construct(\mysqli $m, string $prefix, string $charset = 'utf8mb4')
+    /** Whether the session is set up as the dump and the import need it. */
+    private bool $ready;
+
+    /** @param bool $setUp false for a connection others use too: then during() sets the session up and puts it back */
+    public function __construct(\mysqli $m, string $prefix, string $charset = 'utf8mb4', bool $setUp = true)
     {
         $this->m = $m;
         $this->prefix = $prefix;
         $this->charset = $charset;
+        $this->ready = $setUp;
+        if ($setUp) {
+            $this->exec(Db::SESSION_SQL);
+        }
+    }
+
+    /**
+     * Runs $body with the session it needs and gives the connection back as it was. It is the one of WordPress: other
+     * plugins go on with it in the same request, and must not find foreign keys unchecked or the clock on UTC.
+     *
+     * @return mixed
+     */
+    public function during(callable $body)
+    {
+        if ($this->ready) {
+            return $body();
+        }
+        $was = $this->rows('SELECT @@SESSION.sql_mode AS m, @@SESSION.foreign_key_checks AS f, @@SESSION.time_zone AS z')[0];
         $this->exec(Db::SESSION_SQL);
+        $this->ready = true;
+        try {
+            return $body();
+        } finally {
+            $this->ready = false;
+            // the connection may be gone, and with it the session; what $body threw is what matters then
+            try {
+                $this->m->query('SET SESSION sql_mode = ' . $this->quote((string) $was['m']) . ', SESSION foreign_key_checks = ' . (int) $was['f']
+                    . ', SESSION time_zone = ' . $this->quote((string) $was['z']));
+            } catch (\Throwable $e) {
+                $this->ready = false;
+            }
+        }
     }
 
     public function exec(string $sql): int
@@ -47,7 +82,11 @@ class MysqliConnection implements Db
 
     public function quote(?string $v): string
     {
-        return $v === null ? 'NULL' : "'" . Escape::mysql($v) . "'";
+        if ($v === null) {
+            return 'NULL';
+        }
+        // the sql_mode of the host may take a backslash for a letter; the client knows
+        return "'" . ($this->ready ? Escape::mysql($v) : $this->m->real_escape_string($v)) . "'";
     }
 
     public function ident(string $name): string

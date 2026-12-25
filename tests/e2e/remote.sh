@@ -190,14 +190,32 @@ assert d['backups']['$id4']['state'] == 'running'
 print(b[0]['id'], b[0]['kind'])") || rfail "the backup after the failure did not upload"
   echo "ok 5 complete answered 503 once: job failed (kept locally, $id4 still local), next backup uploaded ($id5)"
 
-  # 6. disconnect: the plugin forgets the key and the fake marks the site disconnected
+  # 6. the key is deleted in dosya: the page says the site was disconnected, backups go on here, and it heals by itself
+  dosya_tab() { "${dc[@]}" exec -T site-a bash -c 'curl -s -b /tmp/jr "http://site-a/wp-admin/admin.php?page=dosya-backup&tab=dosya"'; }
+  fake_post /fake/keys '{"revoked":true}' >/dev/null || rfail "keys knob"
+  wpa dosya backup >/dev/null 2>&1 && rfail "a backup with a deleted key says it was uploaded"
+  out=$(wpa dosya status) || rfail "wp dosya status"
+  grep -q '^connected: no (disconnected' <<<"$out" || rfail "status with a deleted key: $out"
+  out=$(dosya_tab)
+  grep -q "This site was disconnected from dosya.dev" <<<"$out" || rfail "the tab does not say that the site was disconnected: $(sed 's/<[^>]*>/ /g' <<<"$out" | tr -s ' \n\t' ' ' | tail -c 1500)"
+  id4=$(wpa dosya list --format=json | json "sorted(d, key=lambda b: b['created'])[-1]['id']") || rfail "list with a deleted key"
+  dump
+  py "assert '$id4' not in d['backups']" || rfail "the newest local backup $id4 is one that dosya knows"
+  wpa dosya verify "$id4" >/dev/null || rfail "the backup with a deleted key is not kept locally"
+  fake_post /fake/keys '{"revoked":false}' >/dev/null || rfail "keys knob"
+  wpa dosya backup >/dev/null || rfail "backup after the key works again"
+  out=$(dosya_tab)
+  grep -q "Connected to dosya" <<<"$out" || rfail "the tab does not show the connection that works again"
+  echo "ok 6 a deleted key: disconnected on the page and in wp dosya status, the backup is kept here, connected again once it works"
+
+  # 7. disconnect: the plugin forgets the key and the fake marks the site disconnected
   wpa dosya disconnect >/dev/null || rfail "wp dosya disconnect"
   out=$(wpa dosya status) || rfail "wp dosya status"
   grep -q '^connected: no' <<<"$out" || rfail "status after disconnect: $out"
   dump
   py 'sites = list(d["sites"].values()); assert sites[0]["status"] == "disconnected", sites[0]["status"]; assert d["keys"] == [] or d["keys"] == {}, d["keys"]' \
     || rfail "fake site after disconnect"
-  echo "ok 6 disconnect: status disconnected, site disconnected and its key deleted on the fake"
+  echo "ok 7 disconnect: status disconnected, site disconnected and its key deleted on the fake"
 
   rm -f "$DUMP"
   echo "E2E remote OK"

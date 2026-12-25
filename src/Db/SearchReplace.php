@@ -55,8 +55,8 @@ final class SearchReplace
             if ($keyset !== '') {
                 $where .= ' AND ' . $keyset;
             }
-            $select = array_merge($pk, array_column($text, 'name'));
-            $rows = $this->db->rows('SELECT ' . implode(',', array_map([$this->db, 'ident'], $select)) . ' FROM ' . $this->db->ident($t)
+            $select = array_map(function (string $name) use ($byName): string { return Schema::read($this->db, $byName[$name]); }, array_merge($pk, array_column($text, 'name')));
+            $rows = $this->db->rows('SELECT ' . implode(',', $select) . ' FROM ' . $this->db->ident($t)
                 . ' WHERE ' . $where . ' ORDER BY ' . implode(',', array_map([$this->db, 'ident'], $pk)) . ' LIMIT ' . self::BATCH);
             foreach ($rows as $r) {
                 $sets = [];

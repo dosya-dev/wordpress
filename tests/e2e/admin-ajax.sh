@@ -44,18 +44,19 @@ ID=$(echo "$LIST" | val "data.backups.$IDX.id"); VOLS=$(echo "$LIST" | val "data
 DL=$(curl -s -c "$JA" -b "$JA" "$A/wp-admin/admin.php?page=dosya-backup" | sed -n 's/.*"downloadBase":"\([^"]*\)".*/\1/p' | sed 's#\\/#/#g')
 # the Backups tab loads api.js + backups.js + restore.js (the list opens the restore dialog); Restore & migrate loads api.js +
 # restore.js; Schedule loads api.js + schedule.js and dosya loads api.js + dosya.js; admin.js is gone
+# no "echo | grep -q" here: a page is more than a pipe holds, so grep may leave before echo is done, which pipefail takes for a miss
 PAGE=$(curl -s -c "$JA" -b "$JA" "$A/wp-admin/admin.php?page=dosya-backup&tab=backups")
-echo "$PAGE" | grep -q 'assets/js/api.js' && echo "$PAGE" | grep -q 'assets/js/backups.js' && echo "$PAGE" | grep -q 'assets/js/restore.js' \
-  && ! echo "$PAGE" | grep -q 'assets/admin.js' || { echo "backups tab scripts wrong" >&2; exit 1; }
+grep -q 'assets/js/api.js' <<<"$PAGE" && grep -q 'assets/js/backups.js' <<<"$PAGE" && grep -q 'assets/js/restore.js' <<<"$PAGE" \
+  && ! grep -q 'assets/admin.js' <<<"$PAGE" || { echo "backups tab scripts wrong" >&2; exit 1; }
 RPAGE=$(curl -s -c "$JA" -b "$JA" "$A/wp-admin/admin.php?page=dosya-backup&tab=restore")
-echo "$RPAGE" | grep -q 'assets/js/api.js' && echo "$RPAGE" | grep -q 'assets/js/restore.js' && ! echo "$RPAGE" | grep -q 'assets/admin.js' \
-  && ! echo "$RPAGE" | grep -q 'assets/js/backups.js' || { echo "restore tab scripts wrong" >&2; exit 1; }
+grep -q 'assets/js/api.js' <<<"$RPAGE" && grep -q 'assets/js/restore.js' <<<"$RPAGE" && ! grep -q 'assets/admin.js' <<<"$RPAGE" \
+  && ! grep -q 'assets/js/backups.js' <<<"$RPAGE" || { echo "restore tab scripts wrong" >&2; exit 1; }
 SPAGE=$(curl -s -c "$JA" -b "$JA" "$A/wp-admin/admin.php?page=dosya-backup&tab=schedule")
-echo "$SPAGE" | grep -q 'assets/js/api.js' && echo "$SPAGE" | grep -q 'assets/js/schedule.js' && ! echo "$SPAGE" | grep -q 'assets/admin.js' \
-  && ! echo "$SPAGE" | grep -q 'assets/js/restore.js' && ! echo "$SPAGE" | grep -q 'assets/js/dosya.js' || { echo "schedule tab scripts wrong" >&2; exit 1; }
+grep -q 'assets/js/api.js' <<<"$SPAGE" && grep -q 'assets/js/schedule.js' <<<"$SPAGE" && ! grep -q 'assets/admin.js' <<<"$SPAGE" \
+  && ! grep -q 'assets/js/restore.js' <<<"$SPAGE" && ! grep -q 'assets/js/dosya.js' <<<"$SPAGE" || { echo "schedule tab scripts wrong" >&2; exit 1; }
 DPAGE=$(curl -s -c "$JA" -b "$JA" "$A/wp-admin/admin.php?page=dosya-backup&tab=dosya")
-echo "$DPAGE" | grep -q 'assets/js/api.js' && echo "$DPAGE" | grep -q 'assets/js/dosya.js' && ! echo "$DPAGE" | grep -q 'assets/admin.js' \
-  && ! echo "$DPAGE" | grep -q 'assets/js/schedule.js' || { echo "dosya tab scripts wrong" >&2; exit 1; }
+grep -q 'assets/js/api.js' <<<"$DPAGE" && grep -q 'assets/js/dosya.js' <<<"$DPAGE" && ! grep -q 'assets/admin.js' <<<"$DPAGE" \
+  && ! grep -q 'assets/js/schedule.js' <<<"$DPAGE" || { echo "dosya tab scripts wrong" >&2; exit 1; }
 # save_settings: the Schedule tab posts its seven controls; volume_mb is not one of them and must survive; an unchecked box arrives as 0
 VOL_BEFORE=$(echo "$LIST" | val data.settings.volume_mb)
 SAVED=$(ajax "$A" "$JA" -F action=dosya_save_settings -F "nonce=$NA" -F schedule=weekly -F time=04:30 -F keep=5 -F safety_copy=0 -F email_fail=1 -F email_ok=0 -F "excludes=wp-content/uploads/videos/**")

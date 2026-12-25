@@ -3,7 +3,7 @@ namespace Dosya\Backup\Db;
 
 final class Schema
 {
-    /** @return array<int,array{name:string,type:string,int:bool,binary:bool,generated:bool,text:bool}> */
+    /** @return array<int,array{name:string,type:string,int:bool,bit:bool,float:bool,binary:bool,generated:bool,text:bool}> */
     public static function columns(Db $db, string $table): array
     {
         $out = [];
@@ -13,7 +13,9 @@ final class Schema
                 'name' => (string) $r['Field'],
                 'type' => $type,
                 'int' => preg_match('/^(tiny|small|medium|big)?int\b/', $type) === 1,
-                'binary' => preg_match('/^(binary|varbinary|tinyblob|blob|mediumblob|longblob|bit|geometry|point|linestring|polygon|multipoint|multilinestring|multipolygon|geometrycollection)\b/', $type) === 1,
+                'bit' => preg_match('/^bit\b/', $type) === 1,
+                'float' => preg_match('/^float\b/', $type) === 1,
+                'binary' => preg_match('/^(binary|varbinary|tinyblob|blob|mediumblob|longblob|geometry|point|linestring|polygon|multipoint|multilinestring|multipolygon|geometrycollection|geomcollection|vector)\b/', $type) === 1,
                 'generated' => self::isGeneratedExtra((string) $r['Extra']),
                 'text' => preg_match('/^(char|varchar|tinytext|text|mediumtext|longtext|json)\b/', $type) === 1,
             ];
@@ -40,12 +42,25 @@ final class Schema
         return (bool) $db->rows('SHOW KEYS FROM ' . $db->ident($table) . ' WHERE Non_unique = 0');
     }
 
+    /**
+     * The column in a SELECT, so that its value arrives whole: the server prints a FLOAT with six digits only, and a BIT
+     * is asked for as the number it is, whatever the client library makes of one.
+     */
+    public static function read(Db $db, array $col): string
+    {
+        $name = $db->ident($col['name']);
+        if ($col['bit']) {
+            return 'CAST(' . $name . ' AS UNSIGNED) AS ' . $name;
+        }
+        return $col['float'] ? $name . ' * 1e0 AS ' . $name : $name;
+    }
+
     public static function literal(Db $db, array $col, ?string $v): string
     {
         if ($v === null) {
             return 'NULL';
         }
-        if ($col['int'] && preg_match('/^-?\d+$/', $v) === 1) {
+        if (($col['int'] || $col['bit']) && preg_match('/^-?\d+$/', $v) === 1) {
             return $v;
         }
         if ($col['binary']) {

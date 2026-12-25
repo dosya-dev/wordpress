@@ -20,6 +20,7 @@
  *                           {part, when: "status"} arms it instead: the part is dropped by the next status call of an
  *                           open session that holds it (the uploader's resume at the start of a step), before answering
  *   POST /fake/fail-next    {route, status?} the next request to that route answers 503 (or status) once
+ *   POST /fake/keys         {revoked: bool} every site key stops working (as when it is deleted in dosya) or works again
  *   POST /fake/delay        {route, ms, count?} requests to that route sleep ms first (count times, default always; 0 clears)
  * Any /api/* request outside the wp_site allowlist (apps/api/src/lib/wp/allowlist.ts) gets the real 403
  * wp_site_scope answer, except the unauthenticated exchange.
@@ -745,6 +746,18 @@ function failNext(array &$s): array
     return [200, ['ok' => true]];
 }
 
+function keys(array &$s): array
+{
+    if (!empty(body()['revoked'])) {
+        $s['revoked_keys'] = $s['keys'];
+        $s['keys'] = [];
+    } else {
+        $s['keys'] = ($s['revoked_keys'] ?? []) + $s['keys'];
+        $s['revoked_keys'] = [];
+    }
+    return [200, ['ok' => true]];
+}
+
 function delay(array &$s): array
 {
     $b = body();
@@ -798,6 +811,7 @@ const ROUTES = [
     ['POST', '#^/fake/forget-part$#', 'fake', 'forgetPart'],
     ['POST', '#^/fake/fail-next$#', 'fake', 'failNext'],
     ['POST', '#^/fake/delay$#', 'fake', 'delay'],
+    ['POST', '#^/fake/keys$#', 'fake', 'keys'],
     ['GET', '#^/fake/health$#', 'fake', 'health'],
 ];
 /** A copy of apps/api/src/lib/wp/allowlist.ts WP_SITE_ROUTES (+ STATIC_SIBLINGS): the only /api paths a wp_site key may call. */

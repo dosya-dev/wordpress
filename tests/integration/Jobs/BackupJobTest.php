@@ -6,6 +6,7 @@ use Dosya\Backup\Archive\FileSource;
 use Dosya\Backup\Archive\PathCodec;
 use Dosya\Backup\Archive\Source;
 use Dosya\Backup\Archive\VolumeReader;
+use Dosya\Backup\Db\DbDumper;
 use Dosya\Backup\Jobs\BackupJob;
 use Dosya\Backup\Jobs\FixedSiteInfo;
 use Dosya\Backup\Jobs\LocalStore;
@@ -164,6 +165,19 @@ final class BackupJobTest extends DbTestCase
         }
     }
 
+    /** The restore refuses such a table and stops, so the owner hears of it while the site is still well. */
+    public function testATableTheRestoreRefusesIsNamedInTheBackup(): void
+    {
+        $merged = $this->prefix . 'merged';
+        $this->db->exec('CREATE TABLE ' . $this->db->ident($this->prefix . 'part') . ' (id INT NOT NULL, KEY id (id)) ENGINE=MyISAM');
+        $this->db->exec('CREATE TABLE ' . $this->db->ident($merged) . ' (id INT NOT NULL, KEY id (id)) ENGINE=MERGE UNION=(' . $this->db->ident($this->prefix . 'part') . ')');
+        $job = new BackupJob($this->db, $this->store, $this->site(), new Excludes(Excludes::defaults()), 3, 1024 * 1024, 64 * 1024);
+        $r = $this->runJob($job, BackupJob::initialCursor('db'));
+        $this->assertSame('done', $r['state'], (string) ($r['error'] ?? ''));
+        $this->assertSame([sprintf(DbDumper::REFUSED_TABLE, $merged)], $r['result']['warnings']);
+        $this->assertArrayHasKey($merged, $this->store->load($r['result']['backup_id'])->tables);
+    }
+
     public function testDbOnlyScopeHasNoFiles(): void
     {
         $job = new BackupJob($this->db, $this->store, $this->site(), new Excludes([]));
@@ -203,6 +217,23 @@ final class BackupJobTest extends DbTestCase
         json_encode($r['result'], JSON_THROW_ON_ERROR);
     }
 
+    public function testAnUploadsFolderThatIsALinkToAnotherPlaceIsNamed(): void
+    {
+        $beside = $this->root . '-shared';
+        Fs::ensureDir($beside);
+        file_put_contents($beside . '/photo.jpg', 'x');
+        Fs::rrmdir($this->root . '/wp-content/uploads');
+        symlink($beside, $this->root . '/wp-content/uploads');
+        try {
+            $site = new FixedSiteInfo(['home' => 'http://a.test', 'abspath' => $this->root, 'content_dir' => $this->root . '/wp-content', 'prefix' => $this->prefix]);
+            $r = $this->runJob(new BackupJob($this->db, $this->store, $site, new Excludes(Excludes::defaults()), 3, 1024 * 1024, 64 * 1024), BackupJob::initialCursor('files'));
+            $this->assertSame('done', $r['state'], (string) ($r['error'] ?? ''));
+            $this->assertSame(['wp-content/uploads is a link to a place outside the site. The backup keeps the link, not the files behind it.'], $r['result']['warnings']);
+        } finally {
+            Fs::rrmdir($beside);
+        }
+    }
+
     public function testContentDirOutsideAbspathIsWarned(): void
     {
         $content = $this->root . '-content';
@@ -217,6 +248,44 @@ final class BackupJobTest extends DbTestCase
                 $this->store->load($r['result']['backup_id'])->warnings);
         } finally {
             Fs::rrmdir($content);
+        }
+    }
+
+    public function testAWpContentThatIsALinkIsNamed(): void
+    {
+        $beside = $this->root . '-content';
+        rename($this->root . '/wp-content', $beside);
+        symlink($beside, $this->root . '/wp-content');
+        try {
+            $site = new FixedSiteInfo(['home' => 'http://a.test', 'abspath' => $this->root, 'content_dir' => $this->root . '/wp-content', 'prefix' => $this->prefix]);
+            $r = $this->runJob(new BackupJob($this->db, $this->store, $site, new Excludes(Excludes::defaults()), 3, 1024 * 1024, 64 * 1024), BackupJob::initialCursor('files'));
+            $this->assertSame('done', $r['state'], (string) ($r['error'] ?? ''));
+            $this->assertStringStartsWith('wp-content is a link to ' . realpath($beside) . '. ', $r['result']['warnings'][0]);
+        } finally {
+            unlink($this->root . '/wp-content');
+            Fs::rrmdir($beside);
+        }
+    }
+
+    public function testWhatTheBackupDoesNotHoldIsNamed(): void
+    {
+        $fn = $this->db->ident($this->prefix . 'fn');
+        $theirs = $this->db->ident('x' . $this->prefix . 'theirs');
+        $view = $this->prefix . 'peek';
+        $this->db->exec("CREATE TABLE $theirs (id INT PRIMARY KEY)");
+        $this->db->exec('CREATE VIEW ' . $this->db->ident($view) . " AS SELECT id FROM $theirs");
+        $this->db->exec("CREATE FUNCTION $fn (x BIGINT) RETURNS BIGINT DETERMINISTIC RETURN x + 1");
+        try {
+            $job = new BackupJob($this->db, $this->store, $this->site(), new Excludes(Excludes::defaults()), 3, 1024 * 1024, 64 * 1024);
+            $r = $this->runJob($job, BackupJob::initialCursor('db'));
+            $this->assertSame('done', $r['state'], (string) ($r['error'] ?? ''));
+            $all = implode("\n", $r['result']['warnings']);
+            $this->assertMatchesRegularExpression('/The database has \d+ stored function\(s\) or procedure\(s\)/', $all);
+            $this->assertStringContainsString('The view ' . $view . ' reads "x' . $this->prefix . 'theirs", which does not belong to this site.', $all);
+        } finally {
+            $this->db->exec("DROP FUNCTION IF EXISTS $fn");
+            $this->db->exec('DROP VIEW IF EXISTS ' . $this->db->ident($view));
+            $this->db->exec("DROP TABLE IF EXISTS $theirs");
         }
     }
 }

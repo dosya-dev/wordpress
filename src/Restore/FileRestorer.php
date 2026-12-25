@@ -22,13 +22,16 @@ final class FileRestorer
     private $selects;
     /** @var callable|null */
     private $protects;
+    private bool $dirModes;
 
     /**
      * $protects (site-relative path => bool) is RestorePlan::protects(): it is run again on the path each destination
      * really resolves to, after in-site symlinks are followed, so a link cannot carry an entry onto a protected file.
+     * $dirModes gives the folders this restore creates their archived mode; off for a move to another host, where the
+     * old host's folder modes may not suit the new one.
      */
     public function __construct(string $root, string $staging, Manifest $m, BackupReader $reader, callable $selects,
-        ?callable $protects = null)
+        ?callable $protects = null, bool $dirModes = false)
     {
         $this->root = rtrim($root, '/');
         $this->staging = rtrim($staging, '/');
@@ -36,17 +39,30 @@ final class FileRestorer
         $this->reader = $reader;
         $this->selects = $selects;
         $this->protects = $protects;
+        $this->dirModes = $dirModes;
     }
 
     public static function start(): array
     {
-        return ['i' => 0, 'blk' => 0, 'links' => 0, 'done' => false, 'mi' => 0, 'links_done' => false, 'moved' => false];
+        return ['flat' => true, 'i' => 0, 'blk' => 0, 'links' => 0, 'dirs' => 0, 'done' => false, 'mi' => 0, 'links_done' => false, 'di' => 0, 'moved' => false];
+    }
+
+    /**
+     * Where the file of manifest row $i waits for move(). The staging folder is inside the web root, and under its own
+     * name the file could be a script or a config file the web server obeys, so it is only a number here, a thousand to
+     * a folder. A cursor without the mark was begun by a version that kept the names.
+     */
+    private function staged(array $c, int $i, string $path): string
+    {
+        return empty($c['flat']) ? PathGuard::resolve($this->staging . '/f', $path)
+            : $this->staging . '/' . intdiv($i, 1000) . '/' . $i . '.part';
     }
 
     public function fetch(array $c, Budget $b, callable $warn): array
     {
-        Fs::ensureDir($this->staging . '/f');
+        Fs::ensureDir($this->staging);
         $links = new AppendLog($this->staging . '/links.jsonl', (int) $c['links']);
+        $dirs = new AppendLog($this->staging . '/dirs.jsonl', (int) ($c['dirs'] ?? 0));
         $n = count($this->m->files);
         $progressed = false;
         while ($c['i'] < $n) {
@@ -68,14 +84,17 @@ final class FileRestorer
                 continue;
             }
             try {
-                $dst = PathGuard::resolve($this->staging . '/f', $path);
+                $dst = $this->staged($c, (int) $c['i'], $path);
             } catch (\InvalidArgumentException $e) {
                 $warn(Text::utf8('Skipped unsafe path ' . $path));
                 $c['i']++;
                 continue;
             }
             if ($type === Format::TYPE_DIR) {
-                Fs::ensureDir($dst);
+                if ($this->dirModes && !is_dir($this->root . '/' . $path)) {
+                    // noted now, before move() touches the site: afterwards a new folder looks like one that was there
+                    $dirs->append(PathCodec::pack($path) + ['m' => (int) ($row['m'] ?? 0)]);
+                }
                 $c['i']++;
                 continue;
             }
@@ -114,12 +133,17 @@ final class FileRestorer
             $c['i']++;
         }
         $c['links'] = $links->length();
+        $c['dirs'] = $dirs->length();
         $c['done'] = $c['i'] >= $n;
         return $c;
     }
 
     public function move(array $c, Budget $b, callable $warn): array
     {
+        if ((int) $c['mi'] === 0 && !is_dir($this->staging)) {
+            // the site is still whole, and the tables of the backup over the files of today would not be
+            throw new \RuntimeException('The files of the backup are gone from the staging folder, so nothing was restored. Please start the restore again.');
+        }
         $rootReal = (string) realpath($this->root);
         $n = count($this->m->files);
         $progressed = false;
@@ -128,7 +152,8 @@ final class FileRestorer
                 return $c;
             }
             $progressed = true;
-            $row = $this->m->files[$c['mi']];
+            $i = (int) $c['mi'];
+            $row = $this->m->files[$i];
             $c['mi']++;
             $path = PathCodec::unpack($row);
             $type = (int) $row['t'];
@@ -138,7 +163,7 @@ final class FileRestorer
             }
             try {
                 $dst = PathGuard::resolve($this->root, $path);
-                $src = PathGuard::resolve($this->staging . '/f', $path);
+                $src = $this->staged($c, $i, $path);
             } catch (\InvalidArgumentException $e) {
                 $warn(Text::utf8('Skipped unsafe path ' . $path));
                 continue;
@@ -159,10 +184,19 @@ final class FileRestorer
                 if (is_link($dst)) {
                     unlink($dst);
                 }
+                if ($this->fileInTheWay($dst)) {
+                    $warn(Text::utf8('Skipped ' . $path . ': a file with that name exists.'));
+                    continue;
+                }
                 Fs::ensureDir($dst);
                 continue;
             }
             if (!is_file($src)) {
+                // in its place already when a step died before it saved; anything else means someone emptied the staging folder
+                clearstatcache(true, $dst);
+                if (!is_file($dst) || filesize($dst) !== (int) $row['s']) {
+                    $warn(Text::utf8('Could not restore ' . $path . ': its staged copy is gone.'));
+                }
                 continue;
             }
             if (is_link($dst)) {
@@ -170,6 +204,10 @@ final class FileRestorer
             }
             if (is_dir($dst)) {
                 $warn(Text::utf8('Skipped ' . $path . ': a folder with that name exists.'));
+                continue;
+            }
+            if ($this->fileInTheWay(dirname($dst))) {
+                $warn(Text::utf8('Skipped ' . $path . ': a file has the name of its folder.'));
                 continue;
             }
             Fs::ensureDir(dirname($dst));
@@ -186,8 +224,7 @@ final class FileRestorer
             $this->restoreLinks((int) $c['links'], $rootReal, $warn);
             $c['links_done'] = true;
         }
-        $c['moved'] = true;
-        return $c;
+        return $this->restoreDirModes($c, $b, $rootReal);
     }
 
     public function cleanup(): void
@@ -195,8 +232,17 @@ final class FileRestorer
         Fs::rrmdir($this->staging);
     }
 
+    /** Whether a file stands where $dir, or a folder above it, has to be made. */
+    private function fileInTheWay(string $dir): bool
+    {
+        while (!file_exists($dir) && $dir !== dirname($dir)) {
+            $dir = dirname($dir);
+        }
+        return !is_dir($dir);
+    }
+
     /**
-     * Report ct_15my: the selector judges the archive's spelling of a path, but an existing in-site symlink in the
+     * The selector judges the archive's spelling of a path, but an existing in-site symlink in the
      * folder chain (wp-content/uploads/alias -> ../..) can make that spelling land on wp-config.php or in the plugin's
      * folder. This re-runs the protected match on where $dst really resolves to. A path that cannot be resolved
      * inside the site counts as protected.
@@ -208,6 +254,38 @@ final class FileRestorer
         }
         $rel = PathGuard::realRelative($dst, $rootReal);
         return $rel === null || !PathGuard::isCanonical($rel) || ($this->protects)($rel);
+    }
+
+    /**
+     * The folders this restore created get the mode they had in the backup, once everything is inside them. The owner
+     * keeps full access, so the site and a later restore can still work there, and no folder comes back writable for
+     * everyone. A cursor from before folder modes has none noted.
+     */
+    private function restoreDirModes(array $c, Budget $b, string $rootReal): array
+    {
+        $length = (int) ($c['dirs'] ?? 0);
+        $c['di'] = (int) ($c['di'] ?? 0);
+        $log = $length > 0 ? new AppendLog($this->staging . '/dirs.jsonl', $length) : null;
+        while ($log !== null && ($page = $log->readFrom($c['di'], 500))) {
+            foreach ($page as [$row, $end]) {
+                $c['di'] = $end;
+                $path = PathCodec::unpack($row);
+                $mode = (int) $row['m'] & 0777;
+                if ($mode === 0 || !PathGuard::isCanonical($path) || !($this->selects)($path, Format::TYPE_DIR)) {
+                    continue;
+                }
+                $dst = PathGuard::resolve($this->root, $path);
+                if (!is_link($dst) && is_dir($dst) && PathGuard::parentInside($dst, $rootReal) && !$this->landsOnProtected($dst, $rootReal)) {
+                    // 02000: the group bit mkdir() took over from the parent on this host stays
+                    chmod($dst, ((int) fileperms($dst) & 02000) | ($mode & 0775) | 0700);
+                }
+                if ($b->exhausted()) {
+                    return $c;
+                }
+            }
+        }
+        $c['moved'] = true;
+        return $c;
     }
 
     private function restoreLinks(int $length, string $rootReal, callable $warn): void

@@ -93,12 +93,14 @@ bin/e2e smoke        # back up and verify from WP-CLI
 bin/e2e admin        # the admin page through its AJAX endpoints
 bin/e2e roundtrip    # back up site A, restore it onto site B as a migration
 bin/e2e remote       # connect to a fake dosya service and upload a backup
+bin/e2e cancel       # stop a restore half way and see that nothing of it is left
+bin/e2e lost-server  # five nights in dosya come back on a new site from the downloaded folders
 bin/e2e plugin-check # WordPress.org Plugin Check against the built zip
 ```
 
 The e2e stack runs the WordPress version named in `readme.txt` under
 `Tested up to`. When WordPress releases, bump the image in `docker/e2e.yml`,
-run the five gates, then bump `Tested up to`.
+run the gates above, then bump `Tested up to`.
 
 Build the zip WordPress.org and dosya.dev ship:
 
@@ -136,8 +138,8 @@ describes it in the words WordPress.org requires.
    (from inside the e2e CLI container, excluding `tests`, `vendor`, `build`,
    `docker` and `bin`).
 3. Merge, then sync this repository. Every push to `main` runs
-   `.github/workflows/wordpress-org.yml`: PHPUnit on PHP 8.3 and 7.4 and all
-   five e2e lanes, then `bin/wporg-deploy`, which commits the `bin/build`
+   `.github/workflows/wordpress-org.yml`: PHPUnit on PHP 8.3 and 7.4 and the
+   six e2e lanes it lists, then `bin/wporg-deploy`, which commits the `bin/build`
    output to the WordPress.org SVN `trunk/` and `tags/<version>/`.
 
 A push that keeps the version only updates `readme.txt` and the directory

@@ -100,4 +100,16 @@ final class MailTest extends TestCase
         $this->assertNull(Mail::build($this->status('done', null, [], 'restore'), $this->ctx(['email_ok' => true]), $this->t));
         $this->assertNull(Mail::build($this->status('cancelled'), $this->ctx(), $this->t));
     }
+
+    public function testDoneNamesItsWarnings(): void
+    {
+        $m = Mail::build($this->status('done', null, ['size' => 1048576, 'warnings' => ["File changed while it was\nbeing saved: a.txt"]]), $this->ctx(['email_ok' => true]), $this->t);
+        $this->assertSame('[Acme] Backup complete, with warnings', $m['subject']);
+        $this->assertStringContainsString("\n\nIt has 1 warning:\n- File changed while it was being saved: a.txt\n\n", $m['body']);
+        $many = array_map(function (int $i): string { return 'w' . $i . '.'; }, range(1, 12));
+        $m = Mail::build($this->status('done', null, ['size' => 1048576, 'warnings' => $many]), $this->ctx(['email_ok' => true]), $this->t);
+        $this->assertStringContainsString("It has 12 warnings:\n- w1.\n", $m['body']);
+        $this->assertStringContainsString("- w10.\nAnd 2 more.\n", $m['body']);
+        $this->assertStringNotContainsString('w11.', $m['body']);
+    }
 }

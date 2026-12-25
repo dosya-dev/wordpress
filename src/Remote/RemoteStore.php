@@ -106,6 +106,16 @@ final class RemoteStore
      */
     public function previousIsUsable(array $serverBackups, Manifest $prev, int $now): bool
     {
+        $since = self::fullSince($prev);
+        return $since !== null && $now - $since < self::CHAIN_MAX_AGE && !$this->isMissingFrom($serverBackups, $prev);
+    }
+
+    /**
+     * Whether $prev or a backup it reads is not listed as stored.
+     * @param list<array<string,mixed>> $serverBackups GET /api/wp/sites/{id}/backups
+     */
+    public function isMissingFrom(array $serverBackups, Manifest $prev): bool
+    {
         $stored = [];
         foreach ($serverBackups as $b) {
             if (is_array($b) && is_string($b['id'] ?? null) && in_array($b['state'] ?? null, ['uploaded', 'verified'], true)) {
@@ -114,18 +124,14 @@ final class RemoteStore
         }
         $id = $prev->meta['backup_id'] ?? null;
         if (!is_string($id) || !isset($stored[$id])) {
-            return false;
-        }
-        $since = self::fullSince($prev);
-        if ($since === null || $now - $since >= self::CHAIN_MAX_AGE) {
-            return false;
+            return true;
         }
         foreach (self::refs($prev) as $r) {
             if (!isset($stored[$r['b']])) {
-                return false;
+                return true;
             }
         }
-        return true;
+        return false;
     }
 
     /** When the chain $m belongs to started (its full backup's created time). */

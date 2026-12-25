@@ -35,11 +35,20 @@ class FakeDosyaUploads implements HttpClient
         $this->partSize = $partSize;
     }
 
+    /** @var array{method:string,re:string,status:int}|null */
+    private ?array $failAlways = null;
+
     /** @param array<string,string> $headers response headers, lowercase names (e.g. retry-after) */
     public function failNext(string $method, string $pathRegex, int $status, bool $applyFirst = false, array $headers = []): self
     {
         $this->fail[] = ['method' => $method, 're' => $pathRegex, 'status' => $status, 'applyFirst' => $applyFirst, 'headers' => $headers];
         return $this;
+    }
+
+    /** Refuses every matching request until the next call; a null method ends it. "*" stands for every method. */
+    public function failAlways(?string $method, string $pathRegex = '', int $status = 0): void
+    {
+        $this->failAlways = $method === null ? null : ['method' => $method, 're' => $pathRegex, 'status' => $status];
     }
 
     public function __destruct()
@@ -163,6 +172,10 @@ class FakeDosyaUploads implements HttpClient
             $rec['body_sha256'] = (string) hash_file('sha256', $spill);
         }
         $this->requests[] = $rec;
+        $f = $this->failAlways;
+        if ($f !== null && in_array($f['method'], ['*', $req['method']], true) && preg_match($f['re'], $path) === 1) {
+            return $this->json($f['status'], ['error' => 'Refused by the test']);
+        }
         try {
             return $this->dispatch($req, $path, $query, $spill);
         } finally {

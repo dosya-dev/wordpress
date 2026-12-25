@@ -3,6 +3,7 @@ namespace Dosya\Backup\Tests\integration\Db;
 
 use Dosya\Backup\Db\DbException;
 use Dosya\Backup\Db\DbImporter;
+use Dosya\Backup\Db\MysqliConnection;
 use Dosya\Backup\Db\MysqliDb;
 use Dosya\Backup\Db\UrlPairs;
 use Dosya\Backup\Support\Budget;
@@ -15,13 +16,15 @@ final class DbImporterTest extends DbTestCase
     private string $dir;
     private string $target;
     private MysqliDb $tdb;
+    /** @var string[] what finishSwap() said */
+    private array $warnings = [];
 
     protected function setUp(): void
     {
         parent::setUp();
         $this->dir = sys_get_temp_dir() . '/imp-' . bin2hex(random_bytes(4));
         $this->target = 'u' . bin2hex(random_bytes(3)) . '_';
-        $this->tdb = new MysqliDb((string) getenv('DOSYA_TEST_DB_HOST'), (string) getenv('DOSYA_TEST_DB_USER'), (string) getenv('DOSYA_TEST_DB_PASS'), (string) getenv('DOSYA_TEST_DB_NAME'), $this->target);
+        $this->tdb = $this->connect($this->target);
         $o = $this->db->ident($this->prefix . 'options');
         $this->db->exec("CREATE TABLE $o (option_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, option_name VARCHAR(191) NOT NULL UNIQUE, option_value LONGTEXT NOT NULL)");
         $rows = [
@@ -58,8 +61,81 @@ final class DbImporterTest extends DbTestCase
     {
         do { $c = $imp->import($c, Budget::unlimited()); } while (empty($c['done']));
         do { $c = $imp->transform($c, $pairs, Budget::unlimited(), function (): void {}); } while ($c['tr']['stage'] !== 'done');
-        return $imp->swap($c, function (): void {});
+        $c = $imp->swap($c);
+        $imp->finishSwap($c, function (string $w): void { $this->warnings[] = $w; });
+        return $c;
     }
+
+    /** A connection that refuses the name of every check, as MySQL 8 does while a live table has it. */
+    private function mysql8(): MysqliConnection
+    {
+        $conn = new \mysqli((string) getenv('DOSYA_TEST_DB_HOST'), (string) getenv('DOSYA_TEST_DB_USER'), (string) getenv('DOSYA_TEST_DB_PASS'), (string) getenv('DOSYA_TEST_DB_NAME'));
+        $conn->set_charset('utf8mb4');
+        return new class($conn, $this->prefix) extends MysqliConnection {
+            public function exec(string $sql): int
+            {
+                if (preg_match('/^CREATE TABLE .*CONSTRAINT (`[^`]+`) CHECK/s', $sql, $m) === 1) {
+                    throw new DbException('Duplicate check constraint name ' . $m[1]);
+                }
+                return parent::exec($sql);
+            }
+        };
+    }
+
+    /** MySQL 8 wants the name of a check to be unique in the whole database, and the live table still holds it while the restored one is made. */
+    public function testATableWithNamedChecksRestoresOntoItself(): void
+    {
+        $t = $this->db->ident($this->prefix . 'stock');
+        $this->db->exec("CREATE TABLE $t (id INT NOT NULL PRIMARY KEY, n INT, m INT, CONSTRAINT " . $this->db->ident($this->prefix . 'stock_n') . ' CHECK (n >= 0), CONSTRAINT other CHECK (m < 10))');
+        if (strpos((string) array_values($this->db->rows("SHOW CREATE TABLE $t")[0])[1], 'CHECK') === false) {
+            $this->markTestSkipped('This server reads a check and forgets it.');
+        }
+        $this->db->exec("INSERT INTO $t VALUES (1, 5, 5)");
+        [$m, $reader] = Fixture::dump($this->db, $this->dir);
+        $imp = new DbImporter($this->mysql8(), $reader);
+        $imp->dropOld($this->runAll($imp, $imp->plan($m, [$this->prefix . 'stock'], $this->prefix, $this->prefix), []));
+        $this->assertSame([['id' => '1', 'n' => '5', 'm' => '5']], $this->db->rows("SELECT * FROM $t"));
+        foreach (['(2, -1, 1)', '(2, 1, 11)'] as $row) {
+            try {
+                $this->db->exec("INSERT INTO $t VALUES $row");
+                $this->fail('the restored table lost a check');
+            } catch (DbException $e) {
+                $this->assertStringContainsStringIgnoringCase('constraint', $e->getMessage());
+            }
+        }
+    }
+
+    /** A plugin that looks for one of its checks later does not find it: who runs the restore learns that now, once for each table. @dataProvider prefixes */
+    public function testATableWhoseChecksGotNewNamesIsNamedInAWarning(bool $copy): void
+    {
+        $name = $this->prefix . 'stock_n';
+        foreach (['stock' => 'n INT, m INT, CONSTRAINT ' . $this->db->ident($name) . ' CHECK (n >= 0), CONSTRAINT other CHECK (m < 10)',
+            'price' => 'n INT, m INT, CHECK (m > 0), CONSTRAINT Price_Ok CHECK (n > 0)', 'plain' => 'n INT, CHECK (n > 0)'] as $t => $body) {
+            $this->db->exec('CREATE TABLE ' . $this->db->ident($this->prefix . $t) . " (id INT NOT NULL PRIMARY KEY, $body)");
+        }
+        [$m, $reader] = Fixture::dump($this->db, $this->dir);
+        if (strpos($reader->readAll($m->tables[$this->prefix . 'plain']['schema']), 'CHECK') === false) {
+            $this->markTestSkipped('This server reads a check and forgets it.');
+        }
+        $imp = new DbImporter($this->mysql8(), $reader);
+        $to = $copy ? $this->target : $this->prefix;
+        $imp->dropOld($this->runAll($imp, $imp->plan($m, null, $this->prefix, $to), []));
+
+        $about = function (string $table) use ($to): array {
+            return array_values(array_filter($this->warnings, function (string $w) use ($to, $table): bool { return strpos($w, 'table ' . $to . $table . ' ') !== false; }));
+        };
+        $this->assertCount(2, $this->warnings, implode("\n", $this->warnings));
+        $names = function (string $table) use ($about): array {
+            preg_match_all('/"(\w+)"/', $about($table)[0] ?? '', $m);
+            sort($m[1]);
+            return $m[1];
+        };
+        $this->assertSame(['other', $name], $names('stock'));
+        $this->assertSame(['Price_Ok'], $names('price'), 'a check nobody named has the name the server gives it again');
+        $this->assertStringContainsString('no data is missing', $about('price')[0]);
+    }
+
+    public function prefixes(): array { return ['onto itself' => [false], 'as a copy next to it' => [true]]; }
 
     public function testMigratesIntoANewPrefixAndUrl(): void
     {
@@ -96,7 +172,7 @@ final class DbImporterTest extends DbTestCase
     }
 
     /**
-     * Bounty report 2026-12-18 (ms10): an archive that carries the plugin's
+     * An archive that carries the plugin's
      * jobs table must not replace the live one, or a queued restore with a
      * plan of the archive's own would run next.
      */
@@ -143,7 +219,7 @@ final class DbImporterTest extends DbTestCase
     }
 
     /**
-     * ct_9EQcP49JuaICozePG1Rkp: two installs share the database; an archive restored on ours names the
+     * Two installs share the database; an archive restored on ours names the
      * other's table. The plan is refused before a shadow is created, and the other install keeps its table.
      */
     public function testArchiveNamingAnotherInstallsTableIsRefusedBeforeAnythingRuns(): void
@@ -186,7 +262,7 @@ final class DbImporterTest extends DbTestCase
         $c = $imp->plan($m, null, $this->prefix, $this->target);
         do { $c = $imp->import($c, Budget::unlimited()); } while (empty($c['done']));
         do { $c = $imp->transform($c, [], Budget::unlimited(), function (): void {}); } while ($c['tr']['stage'] !== 'done');
-        $imp->swap($c, function (string $w) use (&$warnings): void { $warnings[] = $w; });
+        $imp->finishSwap($imp->swap($c), function (string $w) use (&$warnings): void { $warnings[] = $w; });
         $this->assertCount(1, $warnings);
         $this->assertStringContainsString('names "' . $this->target . 'v" instead', $warnings[0]);
         $views = array_map(function (array $r): string { return (string) array_values($r)[0]; }, $this->tdb->rows("SHOW FULL TABLES WHERE Table_type = 'VIEW'"));
@@ -216,7 +292,7 @@ final class DbImporterTest extends DbTestCase
 
     public function testSetsTheConnectionCharsetFromTheManifest(): void
     {
-        $tdb = new MysqliDb((string) getenv('DOSYA_TEST_DB_HOST'), (string) getenv('DOSYA_TEST_DB_USER'), (string) getenv('DOSYA_TEST_DB_PASS'), (string) getenv('DOSYA_TEST_DB_NAME'), $this->target, 'latin1');
+        $tdb = $this->connect($this->target, 'latin1');
         $this->assertSame('latin1', $tdb->value('SELECT @@session.character_set_connection'));
         $log = $this->db->ident($this->prefix . 'log');
         $this->db->exec("ALTER TABLE $log CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");

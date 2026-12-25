@@ -8,6 +8,8 @@ final class SettingsSchema
 {
     public const DEFAULTS = [
         'schedule' => 'daily', 'time' => '03:00', 'keep' => 3, 'excludes' => [], 'volume_mb' => 64,
+        // the day a weekly backup runs, 1 (Monday) to 7: Scheduler::sync() sets it, a request cannot; 0 when there is none
+        'weekday' => 0,
         'safety_copy' => true, 'email_fail' => true, 'email_ok' => false,
     ];
     public const TIME_RE = '/^([01]\d|2[0-3]):[0-5]\d$/';
@@ -37,6 +39,9 @@ final class SettingsSchema
         }
         if (array_key_exists('excludes', $in) && is_array($in['excludes'])) {
             $out['excludes'] = self::excludes($in['excludes']);
+        }
+        if ($out['schedule'] !== 'weekly') {
+            $out['weekday'] = 0;
         }
         return $out;
     }

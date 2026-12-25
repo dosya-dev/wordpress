@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# usage: bin/e2e [smoke|roundtrip|admin|plugin-check|remote]
+# usage: bin/e2e [smoke|roundtrip|admin|plugin-check|remote|cancel|lost-server]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mode="${1:-smoke}"
@@ -43,6 +43,7 @@ admin() {
   "${dc[@]}" exec -T site-a bash /tmp/admin-ajax.sh | tee /dev/stderr | grep -q 'ADMIN AJAX OK' || fail "admin ajax flow"
   [ "$(wpb option get home)" = "http://site-b" ] || fail "site-b home changed"
   [ "$(wpb config get DB_NAME)" = "site_b" ] || fail "site-b wp-config was overwritten"
+  schedule
 }
 
 # WP-CLI runs with max_execution_time=0 whatever the ini says, so the 30 s host limit is forced on the PHP command line.
@@ -130,6 +131,11 @@ plugin_check() {
 
 # remote: the real plugin on site-a against the fake dosya service (tests/fake-dosya/server.php)
 . tests/e2e/remote.sh
+# cancel: a restore on site-a that is stopped half way
+. tests/e2e/cancel.sh
+# schedule: part of admin. lost-server: five nights in dosya come back on a new site
+. tests/e2e/schedule.sh
+. tests/e2e/lost-server.sh
 
 case "$mode" in
   smoke) smoke ;;
@@ -137,5 +143,7 @@ case "$mode" in
   roundtrip) roundtrip ;;
   plugin-check) plugin_check ;;
   remote) remote ;;
+  cancel) cancel ;;
+  lost-server) lost_server ;;
   *) fail "unknown mode $mode" ;;
 esac

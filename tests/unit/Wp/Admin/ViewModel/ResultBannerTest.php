@@ -113,4 +113,21 @@ final class ResultBannerTest extends TestCase
         $this->assertSame('Backup skipped.', $b['text']);
         $this->assertSame('caution', $b['tone']);
     }
+
+    public function testRestoreDoneWithWarningsIsCaution(): void
+    {
+        $r = ['backup_id' => 'a', 'snapshot_id' => 'snap1', 'health' => ['ok' => true, 'status' => 200], 'warnings' => ['Could not restore view wp_v']];
+        $b = ResultBanner::build(['kind' => 'restore', 'state' => 'done', 'result' => $r], $this->ctx(['backup_created' => self::NOW - 90000]), $this->t());
+        $this->assertSame('caution', $b['tone']);
+        $this->assertStringContainsString('With 1 warning: Could not restore view wp_v', $b['text']);
+        $this->assertSame('undo', $b['action']['kind']);
+    }
+
+    public function testARestoredSiteThatDoesNotLoadIsNotCalledChecked(): void
+    {
+        $r = ['backup_id' => 'a', 'health' => ['ok' => false, 'status' => 500], 'warnings' => ['The site did not load cleanly after the restore (HTTP 500).']];
+        $b = ResultBanner::build(['kind' => 'restore', 'state' => 'done', 'result' => $r], $this->ctx(['backup_created' => self::NOW - 90000]), $this->t());
+        $this->assertSame('caution', $b['tone']);
+        $this->assertSame('Site restored to yesterday 00:13. With 1 warning: The site did not load cleanly after the restore (HTTP 500).', $b['text']);
+    }
 }

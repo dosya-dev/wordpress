@@ -287,7 +287,7 @@
     return UPLOAD_KEY + files.map(function (f) { return f.name + ':' + f.size + ':' + (f.lastModified || 0); }).sort().join('|');
   }
 
-  var UPLOAD_TTL = 7 * 86400000; // the server drops an unfinished upload long before this
+  var UPLOAD_TTL = 7 * 86400000; // the server keeps the pieces of an unfinished upload for 8 days, so an id kept here never points at nothing
 
   /* Kept as {id, at}. An older plain id string carries no date: it resumes when chosen again and is pruned otherwise. */
   function readUpload(key) {
@@ -422,8 +422,8 @@
         uploading = false;
         var refused = !e.network && e.message !== 'SESSION_EXPIRED';
         if (finishing && refused) {
-          // the server refused the backup (an incremental without its earlier backups, a damaged volume) and dropped the upload
-          forgetUpload(key);
+          // a damaged backup was dropped by the server; one that only waits for an earlier backup is kept there, so the same files chosen again send nothing twice
+          if (e.code !== 'needs_earlier_backup') { forgetUpload(key); }
           uploadMessage(A.errorText(e), true);
           return;
         }

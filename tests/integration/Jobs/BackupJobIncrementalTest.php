@@ -29,6 +29,7 @@ final class BackupJobIncrementalTest extends DbTestCase
     private string $tmp;
     private string $root;
     private int $t0;
+    private int $nights = 0;
     private LocalStore $store;
     private FakeDosyaApi $fake;
     private RemoteStore $remoteStore;
@@ -294,6 +295,104 @@ final class BackupJobIncrementalTest extends DbTestCase
         $this->assertSame([], $this->lastComplete()['refs']);
     }
 
+    /** One night's backup the way the runner does it: null when it failed, and then the job cleans up after itself. */
+    private function night(int $keep): ?string
+    {
+        // the nights of a test are over within a second: the ones before get a time of their own, oldest first
+        foreach (array_reverse($this->store->list()) as $b) {
+            if ($b['created'] > $this->t0 + 500) {
+                $p = $this->store->publicManifestPath($b['id']);
+                $pub = json_decode((string) file_get_contents($p), true);
+                $pub['created'] = $this->t0 + (++$this->nights);
+                file_put_contents($p, json_encode($pub));
+            }
+        }
+        $job = $this->job($keep);
+        $state = 'queued';
+        $cursor = BackupJob::initialCursor('full');
+        for ($i = 0; $i < 5000; $i++) {
+            try {
+                $r = $job->step($state, $cursor, Budget::unlimited());
+            } catch (\RuntimeException $e) {
+                $job->abort($cursor);
+                return null;
+            }
+            $cursor = json_decode(json_encode($r['cursor'], JSON_THROW_ON_ERROR), true);
+            $state = $r['state'];
+            if (in_array($state, ['done', 'skipped'], true)) {
+                return $state === 'done' ? $r['result']['backup_id'] : null;
+            }
+        }
+        $this->fail('job did not finish');
+    }
+
+    /** Every backup on this site can be read completely, whatever was removed. */
+    private function assertStoreIsWhole(): void
+    {
+        foreach ($this->store->list() as $b) {
+            foreach ($this->store->load($b['id'])->publicView()['refs'] as $r) {
+                $this->assertFileExists($this->store->volumePath($r['b'], (int) $r['v']), 'an earlier backup of ' . $b['id'] . ' was removed');
+            }
+        }
+    }
+
+    /** @dataProvider reasonsForRefusedUploads */
+    public function testNightsWithoutAnUploadDoNotPileUpBackups(int $keep, string $method, string $path, int $status): void
+    {
+        for ($n = 0; $n < 3; $n++) {
+            $this->put('wp-content/uploads/n' . $n . '.txt', 'night ' . $n, $this->t0 + $n);
+            $this->assertNotNull($this->night($keep));
+        }
+        $this->fake->failAlways($method, $path, $status);
+        for ($n = 0; $n < 8; $n++) {
+            $this->assertNull($this->night($keep));
+            // the newest ones stay, the one of this night, and the last uploaded chain of three as long as one of them reads it
+            $this->assertLessThanOrEqual($keep + 1 + 3, count($this->store->list()), 'night ' . $n);
+            $this->assertStoreIsWhole();
+        }
+        $newest = $this->store->list()[0]['id'];
+        $this->fake->failAlways(null);
+        $id = $this->night($keep);
+        $this->assertNotNull($id, 'the first night after that works again');
+        $left = array_column($this->store->list(), 'id');
+        $this->assertLessThanOrEqual($keep + 3, count($left));
+        $this->assertSame($keep > 1, in_array($newest, $left, true));
+        $this->assertStoreIsWhole();
+    }
+
+    public static function reasonsForRefusedUploads(): array
+    {
+        return [
+            'the key was deleted' => [2, '*', '#.#', 401],
+            'the storage is full' => [2, '*', '#^/api/upload/#', 413],
+            'the folder is in the trash' => [3, 'POST', '#^/api/wp/backups$#', 404],
+            'only one backup is kept' => [1, '*', '#.#', 401],
+        ];
+    }
+
+    public function testTheOnlyKeptBackupStaysUntilTheNewOneIsFinished(): void
+    {
+        $id1 = $this->night(1);
+        $this->changeTwoFiles();
+        $job = $this->job(1);
+        $r = $job->step('queued', BackupJob::initialCursor('full'), Budget::unlimited());
+        $this->assertSame([$id1], array_column($this->store->list(), 'id'));
+        $this->assertSame('incremental', $r['cursor']['kind']);
+    }
+
+    public function testAFullBackupMadeBecauseAnEarlierOneIsGoneSaysSo(): void
+    {
+        $id1 = $this->backup();
+        $this->fake->backups[$id1]['state'] = 'expired';
+        $r = $this->drive($this->job(), BackupJob::initialCursor('full'));
+        $this->assertSame('full', $this->store->load($r['result']['backup_id'])->meta['kind']);
+        $this->assertSame([BackupJob::BASE_GONE], $r['result']['warnings']);
+        $this->assertSame('An earlier backup is no longer in dosya, so this backup is a full one.', BackupJob::BASE_GONE);
+
+        $r = $this->drive($this->job(), BackupJob::initialCursor('full'));
+        $this->assertSame([], $r['result']['warnings'], 'said once: the next backup builds on the new full one');
+    }
+
     public function testAChainReadingMoreThanTheServerRefCapTakesAFull(): void
     {
         $id1 = $this->backup();
@@ -347,6 +446,41 @@ final class BackupJobIncrementalTest extends DbTestCase
         $this->assertSame($id2, $rows['wp-content/uploads/a.bin']['loc']['b']);
         $this->assertSame($this->t0 + 30, (int) $rows['wp-content/uploads/a.bin']['mt']);
         $this->assertSame($id1, $rows['wp-content/uploads/b.bin']['loc']['b']);
+    }
+
+    /** chmod moves neither size nor mtime, so the file is reused from the earlier volume, but with the mode it has now. */
+    public function testAPermissionOnlyChangeIsRecordedAndComesBackInARestore(): void
+    {
+        $file = $this->root . '/wp-content/uploads/c.txt';
+        $dir = $this->root . '/wp-content/uploads';
+        chmod($file, 0644);
+        chmod($dir, 0755);
+        $id1 = $this->backup();
+        $before = $this->fileRows($this->store->load($id1))['wp-content/uploads/c.txt'];
+        $this->assertSame('644', decoct($before['m']));
+
+        chmod($file, 0600);
+        chmod($dir, 0750);
+        $id2 = $this->backup();
+        $m2 = $this->store->load($id2);
+        $this->assertSame('incremental', $m2->meta['kind']);
+        $row = $this->fileRows($m2)['wp-content/uploads/c.txt'];
+        $this->assertSame($id1, $row['loc']['b'], 'the content is still read from the earlier volume');
+        $this->assertSame('600', decoct($row['m']), 'the file mode of this backup, not of the earlier one');
+        $this->assertSame(['m' => 0600] + $before, ['m' => $row['m']] + $row, 'nothing else in the row changes');
+
+        // the folder is lost and restored on the same site
+        Fs::rrmdir($dir);
+        $plan = RestorePlan::build($m2, $this->site(), ['scope' => 'files', 'health' => false]);
+        $this->assertFalse($plan['migration']);
+        $restore = new RestoreJob($this->db, $this->store, $this->site(), new MaintenanceGuard($this->root . '/wp-content/mu-plugins', $this->root . '/wp-content'),
+            function (string $url): array { return ['status' => 200, 'body' => 'ok']; });
+        $r = $this->drive($restore, RestoreJob::initialCursor($plan));
+        $this->assertSame('done', $r['state'], (string) ($r['error'] ?? ''));
+        clearstatcache();
+        $this->assertSame('first version', file_get_contents($file));
+        $this->assertSame('600', decoct(fileperms($file) & 07777));
+        $this->assertSame('750', decoct(fileperms($dir) & 07777));
     }
 
     public function testListUnreachableFallsBackToFullWithAWarning(): void

@@ -1351,7 +1351,7 @@ msgid "Uploads resume where they stopped if the connection drops."
 msgstr ""
 
 #: src/Wp/Admin/templates/restore.php:22
-msgid "An incremental backup needs the earlier backups it builds on, so a full backup is the safe choice for moving a site."
+msgid "An incremental backup needs the earlier backups it builds on. Upload those first, the oldest one first. If one is missing, you are told which one."
 msgstr ""
 
 #: src/Wp/Admin/templates/schedule.php:13
@@ -1427,7 +1427,7 @@ msgid "Advanced: exclude folders and files"
 msgstr ""
 
 #: src/Wp/Admin/templates/schedule.php:77
-msgid "One pattern per line. Defaults already skip caches, logs and other backup plugins' folders."
+msgid "One pattern per line, counted from the WordPress folder. Defaults already skip caches, log files over 10 MB and other backup plugins' folders."
 msgstr ""
 
 #: src/Wp/Admin/templates/schedule.php:89
@@ -1456,4 +1456,34 @@ msgstr ""
 
 #: src/Wp/Plugin.php:302
 msgid "Another backup or restore is already running."
+msgstr ""
+
+#. translators: %s: date and time of the restored backup.
+#: src/Wp/Admin/I18nCatalog.php
+#, php-format
+msgid "Site restored to %s."
+msgstr ""
+
+#. translators: %d: number of warnings.
+#: src/Wp/Admin/I18nCatalog.php
+#, php-format
+msgid "It has %d warning:"
+msgstr ""
+
+#. translators: %d: number of warnings.
+#: src/Wp/Admin/I18nCatalog.php
+#, php-format
+msgid "It has %d warnings:"
+msgstr ""
+
+#. translators: %d: number of warnings that are not listed.
+#: src/Wp/Admin/I18nCatalog.php
+#, php-format
+msgid "And %d more."
+msgstr ""
+
+#. translators: %s: site name.
+#: src/Wp/Admin/I18nCatalog.php
+#, php-format
+msgid "[%s] Backup complete, with warnings"
 msgstr ""

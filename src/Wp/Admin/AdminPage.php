@@ -58,7 +58,7 @@ final class AdminPage
             'ajaxUrl' => admin_url('admin-ajax.php'),
             'nonce' => wp_create_nonce(Ajax::NONCE),
             'downloadBase' => Download::url('__ID__', '__FILE__'),
-            'chunkSize' => (int) max(262144, min(1048576, wp_max_upload_size() - 65536)),
+            'chunkSize' => self::chunkSize((int) wp_max_upload_size()),
             'homeUrl' => home_url(),
             'tab' => $tab,
             'domain' => (string) wp_parse_url(home_url(), PHP_URL_HOST),
@@ -68,6 +68,12 @@ final class AdminPage
             'perPage' => ListAssembler::PER_PAGE,
             'i18n' => self::i18nStrings(),
         ]);
+    }
+
+    /** What one request may carry, with room for the rest of the form. A host can allow less than the pieces we would like. */
+    public static function chunkSize(int $limit): int
+    {
+        return $limit <= 0 ? 262144 : max(1024, min(1048576, $limit - min(65536, intdiv($limit, 4))));
     }
 
     /**

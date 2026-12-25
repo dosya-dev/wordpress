@@ -26,6 +26,39 @@ final class DosyaClientTest extends TestCase
         $this->assertSame(['backup_id' => str_repeat('a', 32), 'kind' => 'full', 'started_at' => 1700000000], json_decode($r['body'], true));
     }
 
+    /** @dataProvider answers */
+    public function testTellsWhetherDosyaStillKnowsTheSite(int $status, $body, ?bool $expected): void
+    {
+        $heard = [];
+        $f = (new FakeHttpClient())->on('GET', '/api/wp/sites/s1/backups', $status, $body)->on('POST', '/api/wp/connect/exchange', $status, $body);
+        $c = new DosyaClient($f, 'https://api.dosya.dev', 'dos_secretkey', 'x', function (bool $accepted) use (&$heard): void { $heard[] = $accepted; });
+        foreach (['listBackups' => ['s1'], 'exchange' => ['c', 'v']] as $method => $args) {
+            try {
+                $c->$method(...$args);
+            } catch (HttpException $e) {
+                $this->assertSame($status, $e->status);
+            }
+        }
+        // the exchange carries no key, so its answer says nothing about it
+        $this->assertSame($expected === null ? [] : [$expected], $heard);
+    }
+
+    public static function answers(): array
+    {
+        return [
+            'fine' => [200, ['backups' => []], true],
+            'the key is gone' => [401, ['error' => 'Invalid or expired API key'], false],
+            'the site was disconnected' => [409, ['error' => 'This site is not active in dosya. Connect it again.', 'reason' => 'site_not_active'], false],
+            'the same as a bare code' => [409, ['error' => 'site_not_active'], false],
+            'another conflict' => [409, ['error' => 'busy', 'reason' => 'locked'], null],
+            'not allowed' => [403, ['error' => 'forbidden'], null],
+            'too many requests' => [429, '', null],
+            'a server error' => [500, '', null],
+            'a page of some proxy' => [401, '<html>Sign in to the network</html>', null],
+            'no answer' => [0, '', null],
+        ];
+    }
+
     public function testErrorPrefersReasonThenError(): void
     {
         $f = (new FakeHttpClient())->on('POST', '/api/wp/backups', 409, ['error' => 'site_not_active']);

@@ -10,8 +10,7 @@ use PHPUnit\Framework\TestCase;
 /**
  * A restore only ever creates, replaces or drops tables under this install's
  * own prefix. On a shared database a manifest naming another install's
- * b_posts would otherwise be swapped over and dropped (report
- * ct_9EQcP49JuaICozePG1Rkp, 2026-12-16).
+ * b_posts would otherwise be swapped over and dropped.
  */
 final class TableNamesTest extends TestCase
 {

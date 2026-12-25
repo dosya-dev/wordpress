@@ -19,6 +19,6 @@ defined('ABSPATH') || exit;
         <p class="dosya-hint"><?php esc_html_e('Choose every file of the backup: manifest.json.gz and each vNNNN.dosya volume.', 'dosya-backup-restore-migration'); ?></p>
     </div>
     <p><?php esc_html_e('Uploads resume where they stopped if the connection drops.', 'dosya-backup-restore-migration'); ?></p>
-    <p><?php esc_html_e('An incremental backup needs the earlier backups it builds on, so a full backup is the safe choice for moving a site.', 'dosya-backup-restore-migration'); ?></p>
+    <p><?php esc_html_e('An incremental backup needs the earlier backups it builds on. Upload those first, the oldest one first. If one is missing, you are told which one.', 'dosya-backup-restore-migration'); ?></p>
     <div class="dosya-panel dosya-upload-progress" data-dosya="upload-progress" aria-live="polite" hidden></div>
 </section>

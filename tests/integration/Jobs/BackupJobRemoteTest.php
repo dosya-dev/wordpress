@@ -210,6 +210,29 @@ final class BackupJobRemoteTest extends DbTestCase
             $this->assertSame($v['sha256'], hash_file('sha256', $this->store->volumePath($id, (int) $v['v'])));
         }
         $this->assertFileExists($this->store->publicManifestPath($id));
+        $this->assertFileDoesNotExist($this->store->backupDir($id) . '/entries.jsonl');
+        $this->assertFileDoesNotExist($this->store->backupDir($id) . '/files.jsonl');
+    }
+
+    public function testACancelDuringTheUploadKeepsTheLocalBackup(): void
+    {
+        $jobs = new JobStore($this->db);
+        $jobs->install();
+        $jobId = $jobs->create('backup', BackupJob::initialCursor('full'));
+        $runner = new StepRunner($this->db, $jobs, function (): Steppable { return $this->job(); });
+        $tick = 0.0;
+        for ($i = 0; $i < 5000 && !isset($jobs->get($jobId)['cursor']['remote']); $i++) {
+            $runner->step($jobId, new Budget(3.5, 0, function () use (&$tick): float { $tick += 1.0; return $tick; }));
+        }
+        $id = $jobs->get($jobId)['cursor']['id'];
+        $requests = count($this->fake->requests);
+        $this->assertTrue($runner->cancel($jobId));
+        $this->assertSame([$id], array_column($this->store->list(), 'id'));
+        foreach ($this->store->load($id)->meta['volumes'] as $v) {
+            $this->assertSame($v['sha256'], hash_file('sha256', $this->store->volumePath($id, (int) $v['v'])));
+        }
+        $this->assertFileDoesNotExist($this->store->backupDir($id) . '/entries.jsonl');
+        $this->assertCount($requests, $this->fake->requests, 'a cancel waits for no other server');
     }
 
     public function testDisconnectingMidUploadKeepsTheBackupLocalWithAWarning(): void

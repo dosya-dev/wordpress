@@ -36,6 +36,9 @@ final class Ajax
         $action = substr(sanitize_key(wp_unslash($_REQUEST['action'] ?? '')), strlen('dosya_'));
         try {
             wp_send_json_success(self::dispatch($action));
+        } catch (MissingBaseException $e) {
+            // the page keeps the upload: the same files chosen again go on from there
+            wp_send_json_error(['message' => $e->getMessage(), 'code' => 'needs_earlier_backup'], 400);
         } catch (\Throwable $e) {
             wp_send_json_error(['message' => $e->getMessage()], 400);
         }
@@ -122,7 +125,7 @@ final class Ajax
             case 'status':
                 return ListAssembler::decorate(ListAssembler::status(self::field('job_id')));
             case 'cancel':
-                return ['cancelled' => Plugin::jobs()->cancel(self::field('job_id'))];
+                return ['cancelled' => Plugin::cancel(self::field('job_id'))];
             case 'restore_dialog':
                 $dlg = self::restoreDialog(sanitize_key(self::field('backup_id')));
                 return $dlg['vm'] + ['backup_id' => $dlg['row']['id'], 'scope' => $dlg['scope']];
@@ -171,7 +174,7 @@ final class Ajax
                     $in['excludes'] = preg_split('/\r\n|\n/', sanitize_textarea_field(wp_unslash($_POST['excludes']))) ?: [];
                 }
                 $saved = Settings::save($in);
-                Scheduler::sync($saved);
+                $saved = Scheduler::sync($saved, true);
                 return ['settings' => $saved] + AdminPage::nextRun($saved);
         }
         throw new \InvalidArgumentException('Unknown action');

@@ -120,4 +120,40 @@ final class SerializedReplaceTest extends TestCase
         foreach ($v as $k => $x) { $out[is_string($k) ? strtr($k, self::PAIRS) : $k] = $this->replaceDeep($x); }
         return $out;
     }
+
+    /** @dataProvider neighbours */
+    public function testAnAddressIsOnlyReplacedWhereItEnds(string $in, string $out): void
+    {
+        $pairs = UrlPairs::build('https://a.com/blog', 'https://b.org/new', '/srv/a', '/srv/b');
+        $this->assertSame($out, SerializedReplace::apply($in, $pairs));
+        $this->assertSame([$out], unserialize(SerializedReplace::apply(serialize([$in]), $pairs)));
+    }
+
+    public function neighbours(): array
+    {
+        $same = function (string $s): array { return [$s, $s]; };
+        return [
+            ['https://a.com/blog', 'https://b.org/new'], ['https://a.com/blog/x', 'https://b.org/new/x'], ['see https://a.com/blog.', 'see https://b.org/new.'],
+            ['"https://a.com/blog?p=1"', '"https://b.org/new?p=1"'], ['https:\/\/a.com\/blog\/x', 'https:\/\/b.org\/new\/x'],
+            ['https%3A%2F%2Fa.com%2Fblog%2Fx', 'https%3A%2F%2Fb.org%2Fnew%2Fx'], ['//a.com/blog#top', '//b.org/new#top'],
+            $same('https://a.com/blog-archive/x'), $same('https://a.com/blog2'), $same('https://a.com/blog_old'), $same('https://a.com/blog.html'),
+            $same('https:\/\/a.com\/blog-archive'), $same('https%3A%2F%2Fa.com%2Fblog-archive'), $same('//a.com/blog-archive'), $same('https://a.com/blog%C3%A9'),
+            ['/srv/a/wp-content', '/srv/b/wp-content'], ['s=/srv/a;', 's=/srv/b;'], $same('/srv/a-old/x'), $same('/srv/ab'), $same('/backup/srv/a/x'),
+        ];
+    }
+
+    public function testAHostIsOnlyReplacedWhereItEnds(): void
+    {
+        $pairs = UrlPairs::build('http://a.com', 'https://b.org');
+        foreach (['http://a.com.au/x', 'http://a.community/', 'http://a.com-x.net', 'http://a.com:8080/x', 'http%3A%2F%2Fa.com%3A8080'] as $other) {
+            $this->assertSame($other, SerializedReplace::apply($other, $pairs));
+        }
+        $this->assertSame('at https://b.org: https://b.org/x', SerializedReplace::apply('at http://a.com: http://a.com/x', $pairs));
+    }
+
+    public function testTheLongerAddressWinsAndTheShorterOneStillCounts(): void
+    {
+        $pairs = UrlPairs::build('http://a.com/wp', 'http://b.org/core') + UrlPairs::build('http://a.com', 'http://b.org');
+        $this->assertSame('http://b.org/core/x http://b.org/wp-old http://b.org/x', SerializedReplace::apply('http://a.com/wp/x http://a.com/wp-old http://a.com/x', $pairs));
+    }
 }

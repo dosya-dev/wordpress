@@ -3,15 +3,24 @@ namespace Dosya\Backup\Jobs;
 
 use Dosya\Backup\Archive\Manifest;
 use Dosya\Backup\Support\Fs;
+use Dosya\Backup\Support\WebDeny;
 
 final class LocalStore
 {
     public const SNAPSHOT_LABEL = 'pre-restore';
+    /** A backup that was brought in on the Restore & migrate tab is kept this long, whatever its age. */
+    private const UPLOADED_KEEP = 7 * 86400;
+    /** Longer than the page remembers an upload it could go on with. */
+    private const INCOMING_KEEP = 8 * 86400;
     private string $dir;
 
-    public function __construct(string $dir)
+    private ?string $siteRoot;
+
+    /** @param string|null $siteRoot the folder of WordPress, whose owner decides whether the backups can be closed to everyone else */
+    public function __construct(string $dir, ?string $siteRoot = null)
     {
         $this->dir = rtrim($dir, '/');
+        $this->siteRoot = $siteRoot;
     }
 
     public static function chooseDir(string $abspath, string $contentDir, string $docRoot, string $suffix, callable $isWritable): string
@@ -25,6 +34,17 @@ final class LocalStore
         return rtrim($contentDir, '/') . '/dosya-backup-local/' . $suffix;
     }
 
+    /** The web root as the address of WordPress tells it: https://a.com/wp in /home/u/public_html/wp is served from /home/u/public_html. '' when the two do not fit. */
+    public static function docRoot(string $abspath, string $siteUrl): string
+    {
+        $abs = rtrim($abspath, '/');
+        $path = rtrim((string) parse_url($siteUrl, PHP_URL_PATH), '/'); // phpcs:ignore WordPress.WP.AlternativeFunctions.parse_url_parse_url -- engine code runs outside WordPress
+        if ($path === '') {
+            return $abs;
+        }
+        return substr($abs, -strlen($path)) === $path ? substr($abs, 0, -strlen($path)) : '';
+    }
+
     public function dir(): string
     {
         return $this->dir;
@@ -33,26 +53,36 @@ final class LocalStore
     public function ensure(): void
     {
         Fs::ensureDir($this->dir);
-        $deny = [
-            'index.php' => "<?php\n// Silence is golden.\n",
-            '.htaccess' => "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n",
-            'web.config' => "<?xml version=\"1.0\"?>\n<configuration><system.webServer><authorization><deny users=\"*\" /></authorization></system.webServer></configuration>\n",
-        ];
         foreach ([$this->dir, dirname($this->dir)] as $d) {
             if (!in_array(basename($d), ['dosya-backup-local', 'dosya-backups'], true) && $d !== $this->dir) {
                 continue;
             }
-            foreach ($deny as $name => $body) {
-                if (!is_file($d . '/' . $name)) {
-                    file_put_contents($d . '/' . $name, $body);
-                }
-            }
+            WebDeny::write($d);
+        }
+        $this->close();
+    }
+
+    /**
+     * A backup holds the whole database, and on a shared host every other account could read it. The folder of all backups
+     * is closed when the site runs as its owner, as it does there. Where PHP runs as another user than the one who owns
+     * the files, that one may be fetching the backups, so the folder stays as the host makes it.
+     */
+    private function close(): void
+    {
+        $ours = in_array(basename(dirname($this->dir)), ['dosya-backup-local', 'dosya-backups'], true);
+        if ($this->siteRoot === null || !$ours || DIRECTORY_SEPARATOR !== '/') {
+            return;
+        }
+        clearstatcache(true, $this->dir);
+        $owner = @fileowner($this->dir);
+        if ($owner !== false && $owner === @fileowner($this->siteRoot) && (((int) @fileperms($this->dir)) & 0077) !== 0) {
+            @chmod($this->dir, 0700); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- engine code runs outside WordPress
         }
     }
 
     public function backupDir(string $id): string
     {
-        if (preg_match('/^[0-9a-f]{32}$/', $id) !== 1) {
+        if (preg_match('/^[0-9a-f]{32}\z/', $id) !== 1) {
             throw new \InvalidArgumentException('Invalid backup id');
         }
         return $this->dir . '/' . $id;
@@ -80,7 +110,7 @@ final class LocalStore
 
     public function incomingDir(string $uploadId): string
     {
-        if (preg_match('/^[0-9a-f]{32}$/', $uploadId) !== 1) {
+        if (preg_match('/^[0-9a-f]{32}\z/', $uploadId) !== 1) {
             throw new \InvalidArgumentException('Invalid upload id');
         }
         return $this->dir . '/incoming/' . $uploadId;
@@ -96,12 +126,8 @@ final class LocalStore
         $volSizes = [];
         $refs = [];
         foreach (is_dir($this->dir) ? (scandir($this->dir) ?: []) : [] as $name) {
-            if (preg_match('/^[0-9a-f]{32}$/', $name) !== 1 || !is_readable($this->publicManifestPath($name))) {
-                continue;
-            }
-            $pub = json_decode((string) file_get_contents($this->publicManifestPath($name)), true);
-            if (!is_array($pub) || ($pub['backup_id'] ?? null) !== $name || !isset($pub['created'], $pub['kind'])
-                || !is_array($pub['volumes'] ?? null)) {
+            $pub = preg_match('/^[0-9a-f]{32}$/', $name) === 1 ? $this->publicManifest($name) : null;
+            if ($pub === null) {
                 continue;
             }
             $size = 0;
@@ -131,6 +157,42 @@ final class LocalStore
         return $out;
     }
 
+    /** In one move: a file cut off by a full disk or a killed request would hide the backup, and prune() removes what list() does not show. */
+    public function writePublicManifest(string $id, Manifest $m): void
+    {
+        $json = json_encode($m->publicView(), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $p = $this->publicManifestPath($id);
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- engine code runs outside WordPress
+        if (@file_put_contents($p . '.tmp', $json) !== strlen($json) || !@rename($p . '.tmp', $p)) { // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
+            throw new \RuntimeException('Could not write the backup details.');
+        }
+    }
+
+    /**
+     * The public manifest of a complete backup, or null. One that is missing, damaged or from before it named the scope is
+     * made again from the full manifest, which is written first.
+     */
+    private function publicManifest(string $id): ?array
+    {
+        $p = $this->publicManifestPath($id);
+        $pub = is_readable($p) ? json_decode((string) file_get_contents($p), true) : null;
+        $sound = is_array($pub) && ($pub['backup_id'] ?? null) === $id && isset($pub['created'], $pub['kind']) && is_array($pub['volumes'] ?? null);
+        if (($sound && isset($pub['scope'])) || !is_file($this->manifestPath($id))) {
+            return $sound ? $pub : null;
+        }
+        try {
+            $m = $this->load($id);
+            if (($m->meta['backup_id'] ?? null) !== $id || !isset($m->meta['created'], $m->meta['kind']) || !is_array($m->meta['volumes'] ?? null)) {
+                return $sound ? $pub : null;
+            }
+            $pub = $m->publicView();
+            $this->writePublicManifest($id, $m);
+        } catch (\Throwable $e) {
+            return $sound || isset($m) ? $pub : null;
+        }
+        return $pub;
+    }
+
     public function load(string $id): Manifest
     {
         return Manifest::loadGz($this->manifestPath($id));
@@ -152,6 +214,10 @@ final class LocalStore
         $list = $this->list();
         foreach ($list as $b) {
             $complete[$b['id']] = true;
+            if ($b['uploaded'] && (int) @filemtime($this->localMetaPath($b['id'])) > $now - self::UPLOADED_KEEP) {
+                $kept[$b['id']] = true;
+                continue;
+            }
             $isSnap = $b['label'] === self::SNAPSHOT_LABEL;
             $keep = $isSnap ? (++$snaps <= $keepSnapshots) : (++$normal <= $keepNormal);
             if ($keep || in_array($b['id'], $protect, true)) {
@@ -170,6 +236,12 @@ final class LocalStore
             if (preg_match('/^[0-9a-f]{32}$/', $name) === 1 && !isset($complete[$name]) && $this->newestMtime($this->dir . '/' . $name) < $now - 86400) {
                 $this->delete($name);
                 $deleted[] = $name;
+            }
+        }
+        $incoming = $this->dir . '/incoming';
+        foreach (is_dir($incoming) ? (scandir($incoming) ?: []) : [] as $name) {
+            if (preg_match('/^[0-9a-f]{32}\z/', $name) === 1 && $this->newestMtime($incoming . '/' . $name) < $now - self::INCOMING_KEEP) {
+                Fs::rrmdir($incoming . '/' . $name);
             }
         }
         return $deleted;
@@ -291,7 +363,7 @@ final class LocalStore
                 $t = max($t, (int) filemtime($p));
             }
         }
-        foreach (glob($dir . '/volumes/*.dosya') ?: [] as $v) {
+        foreach (array_merge(glob($dir . '/volumes/*.dosya') ?: [], glob($dir . '/*.dosya') ?: [], glob($dir . '/manifest.*') ?: []) as $v) {
             $t = max($t, (int) filemtime($v));
         }
         return $t;

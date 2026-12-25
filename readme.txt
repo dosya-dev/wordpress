@@ -4,7 +4,7 @@ Tags: backup, restore, migration, clone, database backup
 Requires at least: 6.9
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.3.2
+Stable tag: 0.3.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -42,6 +42,16 @@ dosya terms of service: https://dosya.dev/terms
 4. The dosya tab: connect the site to keep a second copy of every backup off this server.
 
 == Changelog ==
+
+= 0.3.3 =
+* A restore brings back exact numbers, on/off (BIT) values, collations, MariaDB table options and views in any order. Foreign keys left broken by an earlier restore are repaired.
+* Incremental backups can be uploaded and restored on a new site after a lost server. A missing or damaged earlier backup is named, and the upload is kept until it is there.
+* Scheduled backups follow the site's own clock. A change to summer time, a late visitor or an update no longer moves them.
+* The result names what a backup cannot hold: links to places outside the site, routines, events, and views that read another site's tables.
+* Two starts at the same moment make one job, the screen no longer waits for ever on a step without an answer, and switching the plugin off ends the job.
+* Old backups are removed before a new one is made, so nights without an upload do not fill the disk.
+* When dosya refuses the site's key, the page says that the site was disconnected.
+* While a restore runs, the sign-in page, the REST API and XML-RPC are closed as well, because the plugins that protect them are switched off. An administrator who is signed in stays signed in.
 
 = 0.3.2 =
 * A restore only creates, renames or drops tables and views under this site's own prefix. A backup from another install on a shared database can no longer touch that install's tables; the restore stops with an error instead.

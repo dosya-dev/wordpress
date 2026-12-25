@@ -14,6 +14,12 @@ final class SiteKeyStore
         $sealed = self::seal($plain, self::authKey());
         $a['site_key'] = $sealed;
         $a['encrypted'] = strncmp($sealed, 'plain:', 6) !== 0;
+        $this->write($a);
+    }
+
+    /** @param array<string,mixed> $a */
+    private function write(array $a): void
+    {
         if (is_multisite()) {
             update_site_option(self::OPTION, $a);
         } else {
@@ -21,14 +27,34 @@ final class SiteKeyStore
         }
     }
 
-    /** 'none' when nothing is stored, 'unreadable' when a key is stored but cannot be opened (AUTH_KEY changed), else 'ok'. */
+    /**
+     * 'none' when nothing is stored, 'unreadable' when a key is stored but cannot be opened (AUTH_KEY changed), 'revoked'
+     * when dosya refused it the last time, else 'ok'.
+     */
     public function state(): string
     {
         $a = $this->stored();
         if ($a === null) {
             return 'none';
         }
-        return self::open((string) $a['site_key'], self::authKey()) === null ? 'unreadable' : 'ok';
+        if (self::open((string) $a['site_key'], self::authKey()) === null) {
+            return 'unreadable';
+        }
+        return empty($a['refused_at']) ? 'ok' : 'revoked';
+    }
+
+    /**
+     * Remembers whether dosya accepted $key. A refused one stays stored and is tried again with every backup, so a
+     * connection that works again shows as connected by itself. An answer to a key that was replaced meanwhile is ignored.
+     */
+    public function markAccepted(string $key, bool $accepted): void
+    {
+        $a = $this->stored();
+        if ($a === null || empty($a['refused_at']) === $accepted || self::open((string) $a['site_key'], self::authKey()) !== $key) {
+            return;
+        }
+        $a['refused_at'] = $accepted ? 0 : time();
+        $this->write($a);
     }
 
     /** @return array<string,mixed>|null */

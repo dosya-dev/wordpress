@@ -3,6 +3,8 @@ namespace Dosya\Backup\Wp;
 
 use Dosya\Backup\Archive\FileSource;
 use Dosya\Backup\Archive\VolumeReader;
+use Dosya\Backup\Jobs\JobStore;
+use Dosya\Backup\Jobs\RestoreJob;
 use Dosya\Backup\Jobs\StepRunner;
 use Dosya\Backup\Support\Budget;
 
@@ -184,17 +186,34 @@ final class Cli
     }
 
     /**
-     * Cancel a queued or running job.
+     * Cancel a queued or running job and remove what it had made so far.
+     *
+     * A restore that is already replacing the files and tables of the site can only finish.
      *
      * ## OPTIONS
      *
      * <job-id>
      * : The job.
+     *
+     * [--force]
+     * : Also end a restore that is stuck while it replaces the site. The site can be left half restored.
      */
-    public function cancel(array $args): void
+    public function cancel(array $args, array $assoc): void
     {
-        $this->guard(function () use ($args): void {
-            Plugin::jobs()->cancel((string) $args[0]) ? \WP_CLI::success('Cancelled.') : \WP_CLI::warning('That job is not running.');
+        $this->guard(function () use ($args, $assoc): void {
+            $id = (string) $args[0];
+            $job = Plugin::jobs()->get($id);
+            if (!Plugin::cancel($id, !empty($assoc['force']))) {
+                \WP_CLI::warning('That job is not running.');
+                return;
+            }
+            if ($job['kind'] === 'restore' && in_array($job['state'], RestoreJob::committed(), true)) {
+                \WP_CLI::warning('The site may now hold a mix of old and restored files and tables. Run the restore again to put that right.');
+            }
+            if (JobStore::leftBehind(Plugin::jobs()->get($id))) {
+                \WP_CLI::warning('Not everything the job had made is removed yet. We remove the rest when its last step ends, or before the next backup or restore.');
+            }
+            \WP_CLI::success('Cancelled.');
         });
     }
 
@@ -242,6 +261,11 @@ final class Cli
         if ($state === 'unreadable') {
             \WP_CLI::line('connected: unreadable');
             \WP_CLI::line("Your site's security keys changed, so the saved dosya connection cannot be read. Run: wp dosya connect");
+            return;
+        }
+        if ($state === 'revoked') {
+            \WP_CLI::line('connected: no (disconnected from dosya.dev)');
+            \WP_CLI::line('Uploads are paused, backups are still made on this server. Run: wp dosya connect');
             return;
         }
         $c = $state === 'ok' ? Plugin::connection() : null;

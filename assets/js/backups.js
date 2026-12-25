@@ -195,7 +195,7 @@
     if (!failed && vm.actions.download) {
       var files = [{ label: i18n('download_manifest'), file: 'manifest.json.gz' }];
       for (var v = 1; v <= (parseInt(raw.volumes, 10) || 0); v++) {
-        var name = 'v' + ('000' + v).slice(-4) + '.dosya';
+        var name = 'v' + (v < 1000 ? ('000' + v).slice(-4) : v) + '.dosya';
         files.push({ label: i18n('download_volume', name), file: name });
       }
       files.forEach(function (f) {

@@ -30,14 +30,14 @@ final class RestorePlan
         }
         $site = $m->meta['site'];
         if ($scope !== 'files') {
-            // refused at the request, before the job, the safety snapshot or any file is touched (report ct_9EQcP49JuaICozePG1Rkp)
+            // refused at the request, before the job, the safety snapshot or any file is touched
             TableNames::assertRestorable($m, (string) $site['prefix'], $target->tablePrefix());
         }
         $oldHome = rtrim((string) $site['home'], '/');
         $newHome = rtrim((string) ($opts['new_url'] ?? $target->homeUrl()), '/');
         $oldAbs = rtrim((string) $site['abspath'], '/');
         $newAbs = rtrim($target->absPath(), '/');
-        $migration = strcasecmp($oldHome, $newHome) !== 0 || $oldAbs !== $newAbs;
+        $migration = !self::sameAddress($oldHome, $newHome) || $oldAbs !== $newAbs;
         $pairs = [];
         if ($migration) {
             $pairs = UrlPairs::build($oldHome, $newHome, $oldAbs, $newAbs);
@@ -62,6 +62,15 @@ final class RestorePlan
         ];
     }
 
+    /** The scheme and the host do not know upper and lower case, the path does: /Blog and /blog are two sites. */
+    private static function sameAddress(string $a, string $b): bool
+    {
+        $lower = function (string $url): string {
+            return (string) preg_replace_callback('#^[^/]*//[^/]*#', function (array $m): string { return strtolower($m[0]); }, $url);
+        };
+        return $lower($a) === $lower($b);
+    }
+
     /**
      * Decides which archive entries a restore writes. Paths that are not in canonical form are refused here and by
      * the restorer's destination resolution (both use PathGuard), and protected paths compare on a case- and
@@ -83,7 +92,7 @@ final class RestorePlan
      * The protected-path match on its own: true when a site-relative path is one a restore must never write. The
      * selector judges the archive's spelling of a path; the restorer runs this again on the path the destination
      * really resolves to, so an existing in-site symlink (wp-content/uploads/alias -> ../..) cannot carry an entry
-     * onto wp-config.php or into the plugin's own folder (report ct_15my).
+     * onto wp-config.php or into the plugin's own folder.
      */
     public static function protects(array $plan): callable
     {

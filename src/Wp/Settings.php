@@ -46,6 +46,10 @@ final class Settings
             return $dir;
         }
         $docRoot = isset($_SERVER['DOCUMENT_ROOT']) ? sanitize_text_field(wp_unslash($_SERVER['DOCUMENT_ROOT'])) : '';
+        if ($docRoot === '') {
+            // WP-CLI has no web server to tell it, and the first backup often starts there
+            $docRoot = LocalStore::docRoot(ABSPATH, site_url());
+        }
         $dir = LocalStore::chooseDir(ABSPATH, WP_CONTENT_DIR, $docRoot, strtolower(wp_generate_password(24, false, false)), 'wp_is_writable');
         self::write(self::DIR_OPTION, $dir);
         return $dir;

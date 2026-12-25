@@ -49,6 +49,36 @@ final class FileScannerTest extends TestCase
         return $items;
     }
 
+    public function testALinkToAPlaceOutsideTheSiteIsNamed(): void
+    {
+        $root = sys_get_temp_dir() . '/fsl-' . bin2hex(random_bytes(4));
+        $beside = $root . '-shared';
+        try {
+            mkdir($root . '/wp-content/themes', 0777, true);
+            mkdir($beside . '/uploads', 0777, true);
+            symlink($beside . '/uploads', $root . '/wp-content/uploads');
+            symlink('../../' . basename($beside), $root . '/wp-content/relative');
+            symlink($beside . '/uploads', $root . '/wp-content/known');
+            symlink('themes', $root . '/wp-content/inside');
+            symlink($root, $root . '/wp-content/self');
+            symlink('/nowhere/' . basename($beside), $root . '/wp-content/dead');
+            $warnings = [];
+            $links = [];
+            (new FileScanner($root, new Excludes(['wp-content/known'])))->run(FileScanner::start(), Budget::unlimited(), function (array $i) use (&$links): void {
+                if ($i['t'] === Format::TYPE_SYMLINK) { $links[] = PathCodec::unpack($i); }
+            }, function (string $w) use (&$warnings): void { $warnings[] = $w; });
+            sort($links);
+            $this->assertSame(['wp-content/dead', 'wp-content/inside', 'wp-content/relative', 'wp-content/self', 'wp-content/uploads'], $links, 'every link is still kept as a link');
+            $this->assertSame([
+                'wp-content/relative is a link to a place outside the site. The backup keeps the link, not the files behind it.',
+                'wp-content/uploads is a link to a place outside the site. The backup keeps the link, not the files behind it.',
+            ], $warnings);
+        } finally {
+            Fs::rrmdir($root);
+            Fs::rrmdir($beside);
+        }
+    }
+
     public function testListsTreeHonouringExcludesAndLogRule(): void
     {
         $items = $this->collect(Budget::unlimited());

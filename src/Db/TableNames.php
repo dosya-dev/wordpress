@@ -9,7 +9,7 @@ use Dosya\Backup\Archive\Manifest;
  * install's own, under its base prefix. A backup archive is untrusted input;
  * on a shared database (two installs, prefixes a_ and b_) a manifest naming
  * b_posts would otherwise have the swap rename over, and the cleanup drop,
- * another install's tables (report ct_9EQcP49JuaICozePG1Rkp, 2026-12-16).
+ * another install's tables.
  *
  * Checked once from RestorePlan::build(), so the admin sees the refusal when
  * the restore is requested, and again in DbImporter::plan(), the one entry to
@@ -82,7 +82,8 @@ final class TableNames
         }
     }
 
-    private static function show(string $s): string
+    /** A name from the archive or the database, quoted for a message. */
+    public static function show(string $s): string
     {
         $s = preg_replace('/[^\x20-\x7e]/', '?', $s) ?? '';
         return '"' . (strlen($s) > 80 ? substr($s, 0, 77) . '...' : $s) . '"';

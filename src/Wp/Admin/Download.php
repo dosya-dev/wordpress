@@ -30,7 +30,7 @@ final class Download
         // sanitize_file_name() would turn manifest.json.gz into manifest.json_.gz; the patterns below are the allowlist
         $path = null;
         try {
-            if (preg_match('/^v(\d{4})\.dosya$/', $file, $m) === 1) {
+            if (preg_match('/^v(\d{4,9})\.dosya$/', $file, $m) === 1) {
                 $path = $store->volumePath($id, (int) $m[1]);
             } elseif ($file === 'manifest.json.gz') {
                 $path = $store->manifestPath($id);

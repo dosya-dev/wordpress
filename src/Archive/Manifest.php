@@ -99,6 +99,12 @@ final class Manifest
         return self::fromArray($data);
     }
 
+    /** The first backups did not name their scope: then it is what they hold. */
+    public function scope(): string
+    {
+        return $this->meta['scope'] ?? ($this->files === [] && $this->tables !== [] ? 'db' : ($this->tables === [] && $this->files !== [] ? 'files' : 'full'));
+    }
+
     public function publicView(): array
     {
         $own = $this->meta['backup_id'];
@@ -116,7 +122,7 @@ final class Manifest
         foreach ($this->views as $loc) { $collect($loc); }
         foreach ($this->triggers as $loc) { $collect($loc); }
         return ['format' => self::FORMAT, 'backup_id' => $own, 'created' => $this->meta['created'], 'kind' => $this->meta['kind'],
-            'scope' => $this->meta['scope'] ?? 'full', 'label' => $this->meta['label'] ?? '',
+            'scope' => $this->scope(), 'label' => $this->meta['label'] ?? '',
             'volumes' => $this->meta['volumes'], 'refs' => array_values($refs)];
     }
 }

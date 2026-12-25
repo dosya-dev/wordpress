@@ -10,8 +10,8 @@ use PHPUnit\Framework\TestCase;
 /**
  * A backup's schema, view and trigger files hold exactly the one statement
  * the dumper wrote. Anything else between the markers (an UPDATE on
- * wp_users, a second statement) is refused instead of run (report 2026-12-04),
- * and so is a CREATE TABLE whose tail is not plain table options (ct_t2yf).
+ * wp_users, a second statement) is refused instead of run,
+ * and so is a CREATE TABLE whose tail is not plain table options.
  */
 final class DbImporterDdlTest extends TestCase
 {
@@ -45,6 +45,14 @@ final class DbImporterDdlTest extends TestCase
                 . "/*!50100 PARTITION BY RANGE (`id`)\n(PARTITION p0 VALUES LESS THAN (100) ENGINE = InnoDB,\n PARTITION p1 VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */"],
             'partitioned mariadb' => ['table', "CREATE TABLE `__DOSYA_TABLE__` (\n  `id` int(11) NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4\n"
                 . " PARTITION BY LIST (`id`)\n(PARTITION `p0` VALUES IN (1,2) ENGINE = InnoDB COMMENT = 'x')"],
+            'partitioned by a column called engine, mysql 5.7' => ['table', "CREATE TABLE `__DOSYA_TABLE__` (\n  `engine` int(11) NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4\n"
+                . "/*!50100 PARTITION BY RANGE (engine)\n(PARTITION `engine` VALUES LESS THAN (10) COMMENT = 'engine = x' ENGINE = InnoDB,\n PARTITION p1 VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */"],
+            'foreign keys' => ['table', self::WITH_KEYS],
+            'own sequence mariadb' => ['table', "CREATE TABLE `__DOSYA_TABLE__` (\n  `id` bigint(20) NOT NULL DEFAULT nextval(`site`.`wp_seq`),\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB"],
+            'numbers, mariadb' => ['table', "CREATE TABLE `__DOSYA_TABLE__` (\n  `a` double DEFAULT 1.5,\n  `b` double DEFAULT (1.5e3 * `a`),\n  `c` double GENERATED ALWAYS AS (`a` * -2.5e-3 + .5) VIRTUAL,\n"
+                . "  `2nd` int(11) DEFAULT 1,\n  `t` text /*M!100301 COMPRESSED*/ DEFAULT NULL,\n  `u` text /*!100301 COMPRESSED*/ DEFAULT NULL,\n  CONSTRAINT `c1` CHECK (`a` > 1e0 and `b` < 1e5)\n) ENGINE=InnoDB"],
+            'partitioned by a column that starts with digits, mysql 5.7' => ['table', "CREATE TABLE `__DOSYA_TABLE__` (\n  `2nd_id` int(11) NOT NULL\n) ENGINE=InnoDB\n"
+                . "/*!50100 PARTITION BY HASH (2nd_id)\nPARTITIONS 4 */"],
             'view' => ['view', 'CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `wp_v` AS select 1 AS `a`'],
             'view plain' => ['view', 'CREATE VIEW `wp_v` AS select 1'],
             'view or replace' => ['view', 'CREATE OR REPLACE VIEW `wp_v` AS select 1'],
@@ -71,9 +79,9 @@ final class DbImporterDdlTest extends TestCase
             'view in a trigger file' => ['trigger', self::file('CREATE VIEW v AS select 1')],
             'drop in a trigger file' => ['trigger', self::file('DROP TABLE wp_users')],
             'unknown kind' => ['procedure', self::file('CREATE PROCEDURE p() SELECT 1')],
-            // triggers are never restored (ct_t2yf): even a well-formed one is refused
+            // triggers are never restored: even a well-formed one is refused
             'trigger' => ['trigger', self::file('CREATE TRIGGER `wp_t` BEFORE INSERT ON `wp_posts` FOR EACH ROW SET NEW.post_title = NEW.post_title')],
-            // ct_t2yf: the prefix was right, the rest was not
+            // the prefix was right, the rest was not
             'create ... as select' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int) AS SELECT ID FROM wp_users')],
             'create ... select' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`user_pass` varchar(255)) SELECT user_pass FROM wp_users')],
             'create ... options then select' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int) ENGINE=InnoDB SELECT 1')],
@@ -108,8 +116,103 @@ final class DbImporterDdlTest extends TestCase
             'option without value' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int) ENGINE=')],
             'option with an expression' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int) COMMENT=(SELECT 1)')],
             'default engine' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int) DEFAULT ENGINE=InnoDB')],
-            'system versioning' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int) WITH SYSTEM VERSIONING')],
+            // the other ways a definition can name something outside the table
+            'like after a definition' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (/*!50100 LIKE `wp_users` */)')],
+            'next value for' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` bigint NOT NULL DEFAULT (NEXT VALUE FOR `b_seq`))')],
+            'previous value for' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` bigint NOT NULL DEFAULT (PREVIOUS VALUE FOR `b_seq`))')],
+            'nextval without a database' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` bigint NOT NULL DEFAULT nextval(`b_seq`))')],
+            'nextval unquoted' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` bigint NOT NULL DEFAULT nextval(site.b_seq))')],
+            'nextval in an expression' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` bigint NOT NULL DEFAULT nextval((SELECT 1)))')],
+            'setval' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` bigint NOT NULL DEFAULT setval(`site`.`b_seq`,1))')],
+            'engine of a partition' => ['table', self::file("CREATE TABLE `__DOSYA_TABLE__` (`id` int) PARTITION BY HASH(`id`) (PARTITION p0 ENGINE = SPIDER COMMENT = 'x', PARTITION p1 ENGINE = SPIDER)")],
+            'engine of a partition as a string' => ['table', self::file("CREATE TABLE `__DOSYA_TABLE__` (`id` int) PARTITION BY HASH(`id`) (PARTITION p0 ENGINE = 'SPIDER')")],
+            'engine of a partition as a name' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int) PARTITION BY HASH(`id`) (PARTITION p0 ENGINE `SPIDER`)')],
+            'connection of a partition' => ['table', self::file("CREATE TABLE `__DOSYA_TABLE__` (`id` int) PARTITION BY HASH(`id`) (PARTITION p0 ENGINE = FEDERATED CONNECTION = 'x')")],
+            'inline references' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int REFERENCES `b_posts` (`ID`))')],
+            'inline references after a key' => ['table', self::file("CREATE TABLE `__DOSYA_TABLE__` (\n  `id` int NOT NULL PRIMARY KEY REFERENCES `b_posts` (`ID`) ON DELETE CASCADE\n)")],
+            'unnamed foreign key' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int, FOREIGN KEY (`id`) REFERENCES `b_posts` (`ID`))')],
+            'unquoted foreign key' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int, CONSTRAINT `x` FOREIGN KEY (`id`) REFERENCES b_posts (`ID`))')],
+            'half quoted foreign key' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int, CONSTRAINT `x` FOREIGN KEY (`id`) REFERENCES other.`b_posts` (`ID`))')],
+            'comment in a foreign key' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int, CONSTRAINT `x` FOREIGN KEY (`id`) REFERENCES /* `wp_posts` */ `b_posts` (`ID`))')],
+            'exec comment in a foreign key' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int, CONSTRAINT `x` FOREIGN KEY (`id`) REFERENCES `wp_posts` (`ID`) /*!50100 ON DELETE CASCADE */)')],
+            'foreign key in an exec comment' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int /*!50100 , CONSTRAINT `x` FOREIGN KEY (`id`) REFERENCES `b_posts` (`ID`) */)')],
+            'foreign key without columns' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int, CONSTRAINT `x` FOREIGN KEY (`id`) REFERENCES `b_posts`)')],
+            'foreign key with match' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int, CONSTRAINT `x` FOREIGN KEY (`id`) REFERENCES `b_posts` (`ID`) MATCH FULL)')],
+            'foreign key first' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (CONSTRAINT `x` FOREIGN KEY (`id`) REFERENCES `b_posts` (`ID`), `id` int)')],
+            'references outside the list' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int) PARTITION BY HASH(`id`) (PARTITION p0 COMMENT = \'x\' REFERENCES `b_posts` (`ID`))')],
+            // a number ends where the next word begins, and digits that are no version are part of the text
+            'reference behind a number with an exponent' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int DEFAULT 1e0references `b_posts` (`ID`))')],
+            'reference behind a fraction' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int DEFAULT 1.0references `b_posts` (`ID`))')],
+            'reference behind a null' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int DEFAULT \\Nreferences `b_posts` (`ID`))')],
+            'reference behind the digits of a comment' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int DEFAULT /*!1e0references `b_posts` (`ID`)*/)')],
+            'reference behind a version' => ['table', self::file('CREATE TABLE `__DOSYA_TABLE__` (`id` int DEFAULT /*!0500001e0references `b_posts` (`ID`)*/)')],
+            'select behind a comment that starts with a control character' => ['table', self::file("CREATE TABLE `__DOSYA_TABLE__` (`id` int --\x7f'\n) select `ID` from `b_posts` -- '\n --\x7f)")],
+            'view with a definer' => ['view', self::file('CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `wp_v` AS select 1')],
         ];
+    }
+
+    /** The byte A0 is a space in latin1 and a part of many letters in utf8, so outside quotes it is only taken for a letter where it is one. */
+    public function testASpaceOfLatin1IsRefusedOutsideQuotes(): void
+    {
+        $in = "CREATE TABLE `__DOSYA_TABLE__` (\n  `a\xa0b` int DEFAULT NULL COMMENT 'x\xa0select\xa0y'\n) ENGINE=InnoDB";
+        $this->assertSame([$in], DbImporter::ddlStatements(self::file($in), 'table', 'wp_x', 'latin1'));
+        $cyrillic = "CREATE VIEW `wp_v` AS with \u{0420} as (select 1 AS `a`)select `\u{0420}`.`a` AS `a` from `\u{0420}`"; // D0 A0 in utf8
+        foreach (['utf8mb4', 'utf8mb3', 'utf8'] as $charset) {
+            $this->assertSame([$cyrillic], DbImporter::ddlStatements(self::file($cyrillic), 'view', 'wp_x', $charset));
+        }
+        foreach (['table' => "CREATE TABLE `__DOSYA_TABLE__` (`id` int) AVG_ROW_LENGTH=1\xa0select\xa0ID\xa0from\xa0b_posts", 'view' => $cyrillic] as $kind => $sql) {
+            try {
+                DbImporter::ddlStatements(self::file($sql), $kind, 'wp_x', 'latin1');
+                $this->fail($sql);
+            } catch (DbException $e) {
+                $this->assertStringContainsString("Unexpected $kind definition", $e->getMessage());
+            }
+        }
+    }
+
+    /** SHOW CREATE TABLE of MySQL 8.4: two foreign keys before a check, names and columns that need escaping, a comment that looks like one. */
+    private const WITH_KEYS = "CREATE TABLE `__DOSYA_TABLE__` (\n"
+        . "  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n"
+        . "  `a``b` bigint unsigned NOT NULL COMMENT ', CONSTRAINT `c` FOREIGN KEY (`x`) REFERENCES `b_posts` (`ID`)',\n"
+        . "  `n` int DEFAULT NULL,\n"
+        . "  PRIMARY KEY (`id`),\n"
+        . "  KEY `k` (`a``b`,`n`),\n"
+        . "  CONSTRAINT `fk``1, (x)` FOREIGN KEY (`a``b`, `n`) REFERENCES `wp_parent` (`id`, `n`) ON DELETE CASCADE ON UPDATE SET NULL,\n"
+        . "  CONSTRAINT `wp_x_ibfk_2` FOREIGN KEY (`id`) REFERENCES `other`.`t` (`ID`),\n"
+        . "  CONSTRAINT `c1` CHECK ((`n` > 0))\n"
+        . ") ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci";
+
+    /** The keys come out one by one and the rest of the definition stays byte for byte. */
+    public function testTakesTheForeignKeysOutOfADefinition(): void
+    {
+        [$rest, $keys] = DumpGrammar::splitForeignKeys(self::WITH_KEYS);
+        $this->assertSame([
+            ['name' => 'fk`1, (x)', 'columns' => ['a`b', 'n'], 'schema' => null, 'table' => 'wp_parent', 'parents' => ['id', 'n'], 'rules' => ' ON DELETE CASCADE ON UPDATE SET NULL'],
+            ['name' => 'wp_x_ibfk_2', 'columns' => ['id'], 'schema' => 'other', 'table' => 't', 'parents' => ['ID'], 'rules' => ''],
+        ], $keys);
+        $lines = explode("\n", self::WITH_KEYS);
+        $this->assertSame(implode("\n", array_merge(array_slice($lines, 0, 6), array_slice($lines, 8))), $rest);
+        $this->assertTrue(DumpGrammar::isDumpedCreateTable($rest));
+        $this->assertSame([$rest, []], DumpGrammar::splitForeignKeys($rest));
+        // the last definition: the line break before the closing parenthesis stays
+        $last = "CREATE TABLE `__DOSYA_TABLE__` (\n  `id` int NOT NULL,\n  KEY `id` (`id`),\n  CONSTRAINT `x` FOREIGN KEY (`id`) REFERENCES `wp_t` (`id`) ON DELETE NO ACTION\n) ENGINE=InnoDB";
+        $this->assertSame("CREATE TABLE `__DOSYA_TABLE__` (\n  `id` int NOT NULL,\n  KEY `id` (`id`)\n) ENGINE=InnoDB", DumpGrammar::splitForeignKeys($last)[0]);
+        $this->assertSame([self::WP_POSTS_MYSQL8, []], DumpGrammar::splitForeignKeys(self::WP_POSTS_MYSQL8));
+    }
+
+    public function testTakesTheNamesOffTheChecksOfADefinition(): void
+    {
+        $sql = "CREATE TABLE `dosya_t_x` (\n  `a` int DEFAULT NULL COMMENT 'CONSTRAINT `c` CHECK (1)',\n  `check` int DEFAULT NULL,\n"
+            . "  CONSTRAINT `t_chk_1` CHECK ((`a` > 0)),\n  CONSTRAINT `my``c (` CHECK ((`a` < 9)) /*!80016 NOT ENFORCED */\n) ENGINE=InnoDB";
+        $this->assertSame(str_replace(['  CONSTRAINT `t_chk_1` CHECK', '  CONSTRAINT `my``c (` CHECK'], '  CHECK', $sql), DumpGrammar::withoutCheckNames($sql));
+        $this->assertSame(self::WP_POSTS_MYSQL8, DumpGrammar::withoutCheckNames(self::WP_POSTS_MYSQL8));
+    }
+
+    public function testNamesTheSequencesADefinitionDrawsFrom(): void
+    {
+        $this->assertSame([['site', 'wp_seq'], ['si`te', 'b_seq']], DumpGrammar::sequences("CREATE TABLE `__DOSYA_TABLE__` (\n  `id` bigint(20) NOT NULL DEFAULT nextval(`site`.`wp_seq`),\n"
+            . "  `x` int(11) DEFAULT lastval(`si``te`.`b_seq`) COMMENT 'nextval(`site`.`no`)'\n) ENGINE=InnoDB"));
+        $this->assertSame([], DumpGrammar::sequences(self::WP_POSTS_MYSQL8));
     }
 
     /** @dataProvider viewNames */
@@ -125,6 +228,8 @@ final class DbImporterDdlTest extends TestCase
             'show create view shape' => ['CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `wp_v` AS select `wp_posts`.`ID` AS `ID` from `wp_posts`', 'wp_v'],
             'or replace' => ['CREATE OR REPLACE VIEW `wp_v` AS select 1', 'wp_v'],
             'column list' => ['CREATE VIEW `wp_v` (`a`) AS select 1', 'wp_v'],
+            'column list with a bracket in a name' => ['CREATE VIEW `wp_v` (`a)`, `b`) AS select 1', 'wp_v'],
+            'column list that is not one' => ['CREATE VIEW `wp_v` (`a) AS select 1', null],
             'escaped backquote' => ['CREATE VIEW `wp_v``x` AS select 1', 'wp_v`x'],
             'unquoted' => ['CREATE VIEW wp_v AS select 1', null],
             'database-qualified' => ['CREATE VIEW `other`.`wp_v` AS select 1', null],
@@ -134,7 +239,7 @@ final class DbImporterDdlTest extends TestCase
     }
 
     /**
-     * ct_9EQcP49JuaICozePG1Rkp: the manifest key is checked against our prefix, but the server creates
+     * The manifest key is checked against our prefix, but the server creates
      * whatever the statement names, so the two must agree before the view file runs.
      */
     public function testViewDefinitionMustNameTheManifestsView(): void

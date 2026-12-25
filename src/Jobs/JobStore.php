@@ -2,6 +2,7 @@
 namespace Dosya\Backup\Jobs;
 
 use Dosya\Backup\Db\Db;
+use Dosya\Backup\Db\DbException;
 
 final class JobStore
 {
@@ -54,6 +55,38 @@ final class JobStore
         return $id;
     }
 
+    /**
+     * Makes a job unless one is running. Looking and making happen under one lock, so of two requests at the same moment
+     * only one gets a job. A server that has no such locks, or does not allow them, does without.
+     *
+     * @param int $wait seconds to wait for another start
+     * @return string|null null when a job is running or being started
+     */
+    public function createIfIdle(string $kind, array $cursor, int $wait = 10): ?string
+    {
+        $name = "CONCAT('dosya_start_', MD5(CONCAT(DATABASE(), '.', " . $this->db->quote($this->table) . ')))';
+        try {
+            $got = $this->db->value("SELECT GET_LOCK($name, $wait)");
+        } catch (DbException $e) {
+            $got = null;
+        }
+        if ($got !== null && (int) $got !== 1) {
+            return null;
+        }
+        try {
+            return $this->active() === null ? $this->create($kind, $cursor) : null;
+        } finally {
+            if ($got !== null) {
+                try {
+                    $this->db->value("SELECT RELEASE_LOCK($name)");
+                } catch (DbException $e) {
+                    // the connection is gone, and its locks with it
+                    $got = null;
+                }
+            }
+        }
+    }
+
     public function get(string $id): ?array
     {
         if (preg_match('/^[0-9a-f]{32}$/', $id) !== 1) {
@@ -73,10 +106,43 @@ final class JobStore
             . " AND state NOT IN ('done','failed','skipped','cancelled')");
     }
 
-    public function cancel(string $id): bool
+    /**
+     * Only marks the job. StepRunner::cancel() is the one to call: it also cleans up after the job.
+     *
+     * @param string[] $except states in which the job may not be cancelled
+     */
+    public function cancel(string $id, array $except = []): bool
     {
+        $not = implode(', ', array_map([$this->db, 'quote'], array_merge(StepRunner::TERMINAL, $except)));
         return $this->db->exec('UPDATE ' . $this->table . " SET state = 'cancelled', updated_at = " . time()
-            . ' WHERE id = ' . $this->db->quote($id) . " AND state NOT IN ('done','failed','skipped','cancelled')") > 0;
+            . ' WHERE id = ' . $this->db->quote($id) . " AND state NOT IN ($not)") > 0;
+    }
+
+    /** Whether the job was cancelled or failed and nobody has cleaned up after it yet. */
+    public static function leftBehind(array $job): bool
+    {
+        return in_array($job['state'], ['cancelled', 'failed'], true) && empty($job['cursor']['cleaned']);
+    }
+
+    /** @return array<string,int> the newest jobs leftBehind() is true for: id => when it ended */
+    public function allLeftBehind(int $limit): array
+    {
+        return array_map('intval', array_column($this->db->rows('SELECT id, updated_at FROM ' . $this->table . " WHERE state IN ('cancelled','failed')"
+            . " AND cursor_json NOT LIKE '%\"cleaned\":true%' ORDER BY created_at DESC LIMIT " . max(1, $limit)), 'updated_at', 'id'));
+    }
+
+    /** Keeps with the job that nothing of it is left behind. The rest of its cursor stays: the page reads it. */
+    public function markCleaned(array $job): void
+    {
+        $this->db->exec('UPDATE ' . $this->table . ' SET cursor_json = ' . $this->db->quote(json_encode(['cleaned' => true] + $job['cursor'], self::FLAGS))
+            . ' WHERE id = ' . $this->db->quote($job['id']) . " AND state IN ('cancelled','failed')");
+    }
+
+    /** Whether a restore other than $id is running. */
+    public function otherRestoreRuns(string $id): bool
+    {
+        return $this->db->rows('SELECT id FROM ' . $this->table . " WHERE kind = 'restore' AND state NOT IN ('done','failed','skipped','cancelled') AND id <> "
+            . $this->db->quote($id) . ' LIMIT 1') !== [];
     }
 
     public function recent(string $kind, int $limit): array

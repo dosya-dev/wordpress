@@ -10,10 +10,12 @@ use Dosya\Backup\Archive\Sink;
 use Dosya\Backup\Archive\VolumeSet;
 use Dosya\Backup\Db\Db;
 use Dosya\Backup\Db\DbDumper;
+use Dosya\Backup\Db\DbException;
 use Dosya\Backup\Db\DbImporter;
 use Dosya\Backup\Db\Escape;
 use Dosya\Backup\Remote\RemoteStage;
 use Dosya\Backup\Remote\RemoteStore;
+use Dosya\Backup\Restore\Staging;
 use Dosya\Backup\Scan\Excludes;
 use Dosya\Backup\Scan\FileScanner;
 use Dosya\Backup\Support\AppendLog;
@@ -21,7 +23,7 @@ use Dosya\Backup\Support\Budget;
 use Dosya\Backup\Support\Fs;
 use Dosya\Backup\Support\Text;
 
-final class BackupJob implements Steppable
+final class BackupJob implements Abortable
 {
     private const READ_CHUNK = 1048576;
     private const LIST_PAGE = 500;
@@ -29,6 +31,7 @@ final class BackupJob implements Steppable
     private const FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE;
     public const REMOTE_GONE = 'The dosya connection was removed during the upload; this backup is kept locally only.';
     public const LIST_UNREACHABLE = 'dosya could not be reached to check the earlier backups, so this backup is a full one.';
+    public const BASE_GONE = 'An earlier backup is no longer in dosya, so this backup is a full one.';
     public const CHAIN_TOO_LONG = 'The previous backup chain is too long for an incremental, so this backup is a full one.';
 
     private Db $db;
@@ -76,9 +79,44 @@ final class BackupJob implements Steppable
         throw new \LogicException('unknown backup state ' . $state);
     }
 
+    /** A backup only reads the site, so it can be ended at any point. */
+    public static function committed(): array
+    {
+        return [];
+    }
+
+    /**
+     * A backup that never got its manifest is of no use to anyone and goes. One that did is complete, whatever ended the
+     * job after that (an upload that failed), and stays without the working files.
+     */
+    public function abort(array $c): void
+    {
+        if (!isset($c['id'])) {
+            return;
+        }
+        if (is_file($this->store->publicManifestPath($c['id']))) {
+            $this->removeWorkingFiles($c['id']);
+        } else {
+            $this->store->delete($c['id']);
+        }
+    }
+
+    private function removeWorkingFiles(string $id): void
+    {
+        foreach (['entries.jsonl', 'files.jsonl', PrevIndex::INDEX, PrevIndex::ROWS] as $f) {
+            $p = $this->store->backupDir($id) . '/' . $f;
+            if (is_file($p)) {
+                unlink($p);
+            }
+        }
+    }
+
     private function preflight(array $c): array
     {
         $this->store->ensure();
+        // Also before the new backup, not only after an upload that worked: nights without one must not fill the disk.
+        // The newest ones stay, so there is a complete backup at any moment.
+        $this->store->prune($this->keep, 2, time(), $this->protect);
         $id = bin2hex(random_bytes(16));
         Fs::ensureDir($this->store->backupDir($id) . '/volumes');
         $prefix = $this->db->prefix();
@@ -96,6 +134,10 @@ final class BackupJob implements Steppable
             // only ABSPATH is scanned; say so instead of silently leaving wp-content out
             $c['warnings'][] = Text::utf8('wp-content is outside the WordPress folder and is not included in this backup: ' . $this->site->contentDir());
         }
+        $link = rtrim($this->site->contentDir(), '/');
+        if ($c['scope'] !== 'db' && is_link($link)) {
+            $c['warnings'][] = Text::utf8('wp-content is a link to ' . (realpath($link) ?: (string) readlink($link)) . '. The backup keeps the link only: the plugins, themes and uploads in it are not included.');
+        }
         $c = $this->chooseKind($c);
         if ($c['scope'] === 'files') {
             return $this->next('file_scan', $c);
@@ -106,7 +148,23 @@ final class BackupJob implements Steppable
             return $this->skip($c, $msg);
         }
         $c['dump'] = (new DbDumper($this->db))->plan($this->site->isMultisite(), array_map(function (string $t) use ($prefix): string { return $prefix . $t; }, DbImporter::PLUGIN_STATE_TABLES));
+        if (($left = $this->routines()) !== null) {
+            $c['warnings'][] = $left;
+        }
         return $this->next('db_dump', $c);
+    }
+
+    /** Stored functions, procedures and events belong to the database, not to a table of this site, so a backup does not hold them. */
+    private function routines(): ?string
+    {
+        try {
+            $routines = (int) $this->db->value('SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema = DATABASE()');
+            $events = (int) $this->db->value('SELECT COUNT(*) FROM information_schema.events WHERE event_schema = DATABASE()');
+        } catch (DbException $e) {
+            return null; // the database user may not look
+        }
+        $has = array_filter([$routines > 0 ? $routines . ' stored function(s) or procedure(s)' : '', $events > 0 ? $events . ' event(s)' : '']);
+        return $has === [] ? null : 'The database has ' . implode(' and ', $has) . ', which are not included in this backup. Export them separately if the site needs them.';
     }
 
     /**
@@ -138,6 +196,9 @@ final class BackupJob implements Steppable
             return $c;
         }
         if (!$remote->previousIsUsable($listed, $prev, time())) {
+            if (count($listed) < RemoteStage::LIST_MAX && $remote->isMissingFrom($listed, $prev)) {
+                $c['warnings'][] = self::BASE_GONE;
+            }
             return $c;
         }
         $sizes = $remote->volumeSizes($prev);
@@ -165,7 +226,7 @@ final class BackupJob implements Steppable
     private function dbDump(array $c, Budget $b): array
     {
         [$log, $vs] = $this->open($c);
-        $c['dump'] = (new DbDumper($this->db))->step($c['dump'], $b, $vs);
+        $c['dump'] = (new DbDumper($this->db))->step($c['dump'], $b, $vs, $this->warner($c));
         $this->close($c, $log, $vs);
         $c['progress'] = ['phase' => 'db_dump', 'tables_done' => $c['dump']['i'], 'tables' => count($c['dump']['tables'])];
         if (empty($c['dump']['done'])) {
@@ -231,7 +292,9 @@ final class BackupJob implements Steppable
                     }
                     $vs->endEntry();
                 } elseif ($prev !== null && ($row = $prev->find($path, (int) $item['s'], (int) $item['mt'])) !== null) {
-                    // unchanged since the previous backup: reuse its row, which points at its volume
+                    // unchanged since the previous backup: reuse its row, which points at its volume. A chmod
+                    // moves neither size nor mtime, so the mode is always the one this scan saw.
+                    $row['m'] = (int) $item['m'];
                     $log->append($row);
                     $c['done_bytes'] += (int) $item['s'];
                 } elseif (!is_readable($root . '/' . $path)) {
@@ -322,14 +385,14 @@ final class BackupJob implements Steppable
                 $m = Manifest::fromEntries([
                     'backup_id' => $c['id'], 'created' => $c['created'], 'kind' => 'full', 'scope' => $c['scope'], 'label' => $c['label'],
                     'site' => $c['site'], 'volumes' => $c['fin']['vols'], 'rows' => $c['rows'],
-                ], $entries, $c['warnings']);
+                ], $entries, Warnings::all($c));
                 $this->settleKind($m, $c);
                 $m->saveGz($this->store->manifestPath($c['id']));
             } else {
                 $m = $this->store->load($c['id']);
             }
             if (!is_file($this->store->publicManifestPath($c['id']))) {
-                file_put_contents($this->store->publicManifestPath($c['id']), json_encode($m->publicView(), self::FLAGS));
+                $this->store->writePublicManifest($c['id'], $m);
             }
             $this->store->writeLocalMeta($c['id'], (string) ($c['note'] ?? ''), (string) ($m->meta['site']['home'] ?? ''), false);
             $c['fin']['kind'] = (string) $m->meta['kind'];
@@ -340,13 +403,9 @@ final class BackupJob implements Steppable
         if ($stage === 'remote') {
             return $this->remoteStep($c, $b);
         }
-        $dir = $this->store->backupDir($c['id']);
-        foreach (['entries.jsonl', 'files.jsonl', PrevIndex::INDEX, PrevIndex::ROWS] as $f) {
-            if (is_file($dir . '/' . $f)) {
-                unlink($dir . '/' . $f);
-            }
-        }
+        $this->removeWorkingFiles($c['id']);
         $this->store->prune($this->keep, 2, time(), $this->protect);
+        (new Staging($this->site->contentDir()))->sweep(time());
         $m = $this->store->load($c['id']);
         $size = (int) array_sum(array_column($c['fin']['vols'], 'size'));
         $result = ['backup_id' => $c['id'], 'size' => $size, 'files' => count($m->files), 'tables' => count($m->tables),
@@ -452,9 +511,7 @@ final class BackupJob implements Steppable
     private function warner(array &$c): callable
     {
         return function (string $w) use (&$c): void {
-            if (count($c['warnings']) < 200) {
-                $c['warnings'][] = Text::utf8($w);
-            }
+            Warnings::add($c, $w);
         };
     }
 

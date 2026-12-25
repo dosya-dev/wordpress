@@ -8,7 +8,7 @@ use PHPUnit\Framework\TestCase;
 /**
  * base_url is stored unsealed next to the sealed site key, so production
  * ignores it: an edited option row must not send the key and backups to
- * another host (report ct_t2yf).
+ * another host.
  */
 final class ConnectionBaseTest extends TestCase
 {

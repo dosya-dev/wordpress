@@ -18,6 +18,15 @@ final class SettingsSchemaTest extends TestCase
         $this->assertTrue($out['safety_copy']);
     }
 
+    public function testTheWeekdayIsTheServersOwn(): void
+    {
+        $weekly = array_merge(SettingsSchema::DEFAULTS, ['schedule' => 'weekly', 'weekday' => 4]);
+        $this->assertSame(0, SettingsSchema::DEFAULTS['weekday']);
+        $this->assertSame(4, SettingsSchema::normalize(['keep' => '5', 'weekday' => '2'], $weekly)['weekday'], 'saving something else does not move the day');
+        $this->assertSame(0, SettingsSchema::normalize(['schedule' => 'daily'], $weekly)['weekday']);
+        $this->assertSame(0, SettingsSchema::normalize(['schedule' => 'off'], $weekly)['weekday']);
+    }
+
     public function testInvalidValuesFallBackToCurrent(): void
     {
         $current = SettingsSchema::DEFAULTS;

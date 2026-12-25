@@ -14,7 +14,8 @@ final class Excludes
     {
         $this->globs = [];
         foreach ($globs as $g) {
-            $g = trim(str_replace('\\', '/', (string) $g), "/ \t");
+            // the scanned paths are in their shortest form, so a pattern has to be too
+            $g = implode('/', array_filter(explode('/', trim(str_replace('\\', '/', (string) $g))), function (string $s): bool { return $s !== '' && $s !== '.'; }));
             if ($g !== '') {
                 $re = self::toRegex($g);
                 if (@preg_match($re, '') === false) {
@@ -37,6 +38,14 @@ final class Excludes
             'wp-content/backup-migration*/**', 'wp-content/uploads/backup-migration*/**', 'wp-content/backuply/**',
             '**/.git/**', '**/node_modules/**',
         ];
+    }
+
+    /** A pattern written with the whole path of the site's folder in front, as a file manager shows it, counts from that folder. */
+    public static function fromRoot(string $glob, string $abspath): string
+    {
+        $root = rtrim(str_replace('\\', '/', $abspath), '/') . '/';
+        $g = str_replace('\\', '/', trim($glob));
+        return $root !== '/' && strpos($g, $root) === 0 ? substr($g, strlen($root)) : $glob;
     }
 
     public function with(string $glob): self

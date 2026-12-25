@@ -4,7 +4,7 @@ namespace Dosya\Backup\Wp;
 use Dosya\Backup\Archive\Format;
 use Dosya\Backup\Connect\Connection;
 use Dosya\Backup\Connect\DosyaClient;
-use Dosya\Backup\Db\Db;
+use Dosya\Backup\Db\ForeignKeys;
 use Dosya\Backup\Db\MysqliConnection;
 use Dosya\Backup\Jobs\BackupJob;
 use Dosya\Backup\Jobs\JobStore;
@@ -23,7 +23,7 @@ use Dosya\Backup\Scan\Excludes;
 final class Plugin
 {
     public const BASENAME = 'dosya-backup-restore-migration/dosya-backup.php';
-    private static ?Db $db = null;
+    private static ?MysqliConnection $db = null;
     private static ?string $initError = null;
 
     public static function boot(): void
@@ -73,18 +73,83 @@ final class Plugin
             }
             Scheduler::sync(Settings::get());
             Settings::write('dosya_backup_db_version', DOSYA_BACKUP_VERSION);
+            self::clearLeftovers();
         } catch (\Throwable $e) {
             // the version option stays behind, so init() installs again on the next request and shows the error if it persists
             return;
         }
     }
 
-    /** Leaves no scheduled backups or queued steps behind. */
+    /**
+     * Up to version 0.3.2 a cancelled restore left the files of the backup in wp-content. After an update a step of each
+     * such job removes them in the background, so a site that starts no other job is rid of them too.
+     */
+    public static function clearLeftovers(): void
+    {
+        try {
+            foreach (self::jobs()->recent('restore', 20) as $job) {
+                if (JobStore::leftBehind($job)) {
+                    Scheduler::kick($job['id']);
+                }
+            }
+        } catch (\Throwable $e) {
+            // the next backup or restore removes them before it starts
+            return;
+        }
+    }
+
+    /** After an update, in the background: a large shop has many tables to look at. */
+    public static function queueKeyRepair(int $delay = 0): void
+    {
+        if (function_exists('as_schedule_single_action')) {
+            as_schedule_single_action(time() + $delay, Scheduler::REPAIR, [], Scheduler::GROUP);
+        }
+    }
+
+    /**
+     * Up to version 0.3.2 a restore could leave a foreign key on a table that is gone, and no new row went in, for example
+     * into the download log of a shop. See ForeignKeys::repairLost().
+     */
+    public static function repairForeignKeys(): void
+    {
+        if (self::jobs()->active() !== null) {
+            // a restore moves these tables around itself
+            self::queueKeyRepair(900);
+            return;
+        }
+        $said = [];
+        $db = self::db();
+        $fixed = $db->during(function () use ($db, &$said): array {
+            return (new ForeignKeys($db, $db->prefix(), function (string $w) use (&$said): void { $said[] = $w; }))->repairLost();
+        });
+        if ($fixed) {
+            array_unshift($said, 'repaired the foreign keys of ' . implode(', ', $fixed));
+        }
+        if ($said && defined('WP_DEBUG') && WP_DEBUG) {
+            error_log('dosya-backup: ' . implode(' | ', $said)); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- only when WP_DEBUG is on
+        }
+    }
+
+    /**
+     * Leaves no scheduled backups, queued steps or running job behind: a restore that goes on when the plugin is switched on
+     * again, weeks later, would put the site back to that day. Only one that is already replacing the site stays, as it can
+     * only be finished.
+     */
     public static function deactivate(): void
     {
+        try {
+            $job = self::supported() ? self::jobs()->active() : null;
+            if ($job !== null) {
+                self::cancel($job['id']);
+            }
+        } catch (\Throwable $e) {
+            // switching the plugin off must always work
+            unset($e);
+        }
         if (function_exists('as_unschedule_all_actions')) {
             as_unschedule_all_actions(Scheduler::SCHEDULED, [], Scheduler::GROUP);
             as_unschedule_all_actions(Scheduler::STEP, [], Scheduler::GROUP);
+            as_unschedule_all_actions(Scheduler::REPAIR, [], Scheduler::GROUP);
         }
     }
 
@@ -111,6 +176,9 @@ final class Plugin
                     Settings::write(Settings::OPTION, array_merge(SettingsSchema::DEFAULTS, ['schedule' => 'off']));
                 }
                 Settings::write('dosya_backup_db_version', DOSYA_BACKUP_VERSION);
+                add_action('action_scheduler_init', [self::class, 'clearLeftovers']);
+                add_action('action_scheduler_init', [Scheduler::class, 'ensure']);
+                add_action('action_scheduler_init', [self::class, 'queueKeyRepair'], 10, 0);
             }
         } catch (\Throwable $e) {
             // a failed table install must never take the site down; the plugin stays idle on this request
@@ -144,14 +212,15 @@ final class Plugin
         return is_multisite() ? 'manage_network_options' : 'manage_options';
     }
 
-    public static function db(): Db
+    /** The connection of WordPress itself. What dumps, imports or changes tables runs inside its during(). */
+    public static function db(): MysqliConnection
     {
         if (self::$db === null) {
             global $wpdb;
             if (!($wpdb->dbh instanceof \mysqli)) {
                 throw new \RuntimeException(esc_html__('dosya Backup needs a MySQL or MariaDB database connection.', 'dosya-backup-restore-migration'));
             }
-            self::$db = new MysqliConnection($wpdb->dbh, (string) $wpdb->base_prefix, (string) ($wpdb->charset ?: 'utf8mb4'));
+            self::$db = new MysqliConnection($wpdb->dbh, (string) $wpdb->base_prefix, (string) ($wpdb->charset ?: 'utf8mb4'), false);
         }
         return self::$db;
     }
@@ -198,8 +267,8 @@ final class Plugin
      * The API host a saved connection talks to. base_url sits unsealed in the
      * dosya_backup_connection option (only site_key is encrypted), so in
      * production it is ignored and the client always uses apiBase(): an edited
-     * option row cannot send the site key and backups to another host (report
-     * ct_t2yf). Under WP_DEBUG the stored value is kept, as apiBase() does for
+     * option row cannot send the site key and backups to another host.
+     * Under WP_DEBUG the stored value is kept, as apiBase() does for
      * its own override.
      */
     public static function connectionBase(string $stored, bool $debug, string $apiBase): string
@@ -211,7 +280,16 @@ final class Plugin
     public static function api(): ?DosyaClient
     {
         $c = self::connection();
-        return $c === null ? null : new DosyaClient(new WpHttpClient(), $c->baseUrl, $c->siteKey, self::userAgent());
+        return $c === null ? null : self::client($c);
+    }
+
+    /** Remembers whether dosya still accepts the key, so the page can say when it does not (SiteKeyStore::state). */
+    private static function client(Connection $c): DosyaClient
+    {
+        $key = $c->siteKey;
+        return new DosyaClient(new WpHttpClient(), $c->baseUrl, $key, self::userAgent(), static function (bool $accepted) use ($key): void {
+            (new SiteKeyStore())->markAccepted($key, $accepted);
+        });
     }
 
     /** A client without a site key, for the connect exchange. */
@@ -223,7 +301,7 @@ final class Plugin
     public static function connector(): Connector { return new Connector(); }
 
     public static function jobs(): JobStore { return new JobStore(self::db()); }
-    public static function store(): LocalStore { return new LocalStore((string) apply_filters('dosya_backup_local_dir', Settings::localDir())); }
+    public static function store(): LocalStore { return new LocalStore((string) apply_filters('dosya_backup_local_dir', Settings::localDir()), ABSPATH); }
     public static function site(): SiteInfo { return new WpSiteInfo(); }
     public static function guard(): MaintenanceGuard
     {
@@ -232,14 +310,15 @@ final class Plugin
 
     public static function runner(): StepRunner
     {
-        return new StepRunner(self::db(), self::jobs(), [self::class, 'makeJob']);
+        return new StepRunner(self::db(), self::jobs(), [self::class, 'makeJob'], [self::db(), 'during']);
     }
 
     public static function makeJob(array $job): Steppable
     {
         $s = Settings::get();
         if ($job['kind'] === 'backup') {
-            return new BackupJob(self::db(), self::store(), self::site(), new Excludes(array_merge(Excludes::defaults(), $s['excludes'])),
+            $own = array_map(static function (string $g): string { return Excludes::fromRoot($g, ABSPATH); }, $s['excludes']);
+            return new BackupJob(self::db(), self::store(), self::site(), new Excludes(array_merge(Excludes::defaults(), $own)),
                 (int) $s['keep'], (int) $s['volume_mb'] * 1048576, Format::BLOCK_MAX, [], self::remoteStage());
         }
         if ($job['kind'] === 'restore') {
@@ -256,7 +335,7 @@ final class Plugin
         if ($conn === null) {
             return null;
         }
-        $api = new DosyaClient(new WpHttpClient(), $conn->baseUrl, $conn->siteKey, self::userAgent());
+        $api = self::client($conn);
         return new RemoteStage($api, new RemoteUploader($api, $conn->workspaceId), self::remoteStore(), $conn->siteId);
     }
 
@@ -265,7 +344,7 @@ final class Plugin
     public static function startBackup(string $scope = 'full', bool $kick = true, string $note = '', string $label = 'manual'): string
     {
         self::assertIdle();
-        $id = self::jobs()->create('backup', BackupJob::initialCursor($scope, $label, $note));
+        $id = self::create('backup', BackupJob::initialCursor($scope, $label, $note));
         if ($kick) {
             Scheduler::kick($id);
         }
@@ -274,13 +353,33 @@ final class Plugin
 
     public static function startRestore(string $backupId, array $opts, bool $kick = true): string
     {
-        self::assertIdle();
+        if (self::jobs()->active() !== null) {
+            throw self::busy();
+        }
+        // takes seconds for a big backup, so what else runs is looked at again after it
         $plan = RestorePlan::build(self::store()->load($backupId), self::site(), $opts);
-        $id = self::jobs()->create('restore', RestoreJob::initialCursor($plan));
+        self::assertIdle();
+        $id = self::create('restore', RestoreJob::initialCursor($plan));
         if ($kick) {
             Scheduler::kick($id);
         }
         return $id;
+    }
+
+    /**
+     * Cancels a job and removes what it had made so far. A step is queued first: should this request die half way, that
+     * step does the rest, and a restore that can only finish by now goes on with it.
+     *
+     * @return bool false when the job had ended before
+     * @throws \RuntimeException when a restore is already replacing the site, unless forced
+     */
+    public static function cancel(string $jobId, bool $force = false): bool
+    {
+        $job = self::jobs()->get($jobId);
+        if ($job !== null && !StepRunner::isTerminal($job['state'])) {
+            Scheduler::kick($jobId, 60);
+        }
+        return self::runner()->cancel($jobId, $force);
     }
 
     /** @return array{status:int,body:string} */
@@ -315,8 +414,22 @@ final class Plugin
 
     private static function assertIdle(): void
     {
-        if (self::jobs()->active() !== null) {
-            throw new \RuntimeException(esc_html__('Another backup or restore is already running.', 'dosya-backup-restore-migration'));
+        if (self::jobs()->active() !== null || !self::runner()->settle()) {
+            throw self::busy();
         }
+    }
+
+    private static function create(string $kind, array $cursor): string
+    {
+        $id = self::jobs()->createIfIdle($kind, $cursor);
+        if ($id === null) {
+            throw self::busy();
+        }
+        return $id;
+    }
+
+    private static function busy(): BusyException
+    {
+        return new BusyException(esc_html__('Another backup or restore is already running.', 'dosya-backup-restore-migration'));
     }
 }

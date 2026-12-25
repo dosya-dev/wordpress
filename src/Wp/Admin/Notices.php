@@ -30,11 +30,10 @@ final class Notices
         if ($screen !== null && in_array($screen->id, ['toplevel_page_' . AdminPage::SLUG, 'toplevel_page_' . AdminPage::SLUG . '-network'], true)) {
             return;
         }
-        $notice = self::current();
+        $notice = self::pick(self::current(), static function (string $key): string {
+            return (string) get_user_meta(get_current_user_id(), self::DISMISS_META . $key, true);
+        });
         if ($notice === null) {
-            return;
-        }
-        if ((string) get_user_meta(get_current_user_id(), self::DISMISS_META . $notice['key'], true) === $notice['value']) {
             return;
         }
         $attributes = ['data-dosya-notice' => $notice['key'], 'data-dosya-value' => $notice['value']];
@@ -57,8 +56,30 @@ final class Notices
         self::enqueueDismiss();
     }
 
+    /**
+     * The first notice this user has not dismissed: a dismissed one must not hide the next problem.
+     *
+     * @param array<int,array{key:string,value:string,type:string,message:string}> $notices
+     * @param callable $dismissed the value dismissed last for a key
+     */
+    public static function pick(array $notices, callable $dismissed): ?array
+    {
+        foreach ($notices as $notice) {
+            if ($dismissed($notice['key']) !== $notice['value']) {
+                return $notice;
+            }
+        }
+        return null;
+    }
+
+    /** @return array<int,array{key:string,value:string,type:string,message:string}> every problem there is, the most urgent first */
+    private static function current(): array
+    {
+        return array_values(array_filter([self::failedBackup(), self::lostConnection()]));
+    }
+
     /** @return array{key:string,value:string,type:string,message:string}|null */
-    private static function current(): ?array
+    private static function failedBackup(): ?array
     {
         try {
             // the same job the status card shows: a failed backup stays until a later backup is done
@@ -92,12 +113,18 @@ final class Notices
             );
             return ['key' => 'failed', 'value' => (string) $last['id'], 'type' => 'error', 'message' => $message];
         }
+        return null;
+    }
+
+    /** @return array{key:string,value:string,type:string,message:string}|null */
+    private static function lostConnection(): ?array
+    {
         $keyState = (new SiteKeyStore())->state();
         if ($keyState === 'ok' && (int) Settings::read(self::LOST_AT_OPTION, 0) > 0) {
-            // the key became readable again without a reconnect (the security keys were put back): a later loss is a new one
+            // the connection works again without a reconnect (the security keys were put back): a later loss is a new one
             self::forgetLostAt();
         }
-        if ($keyState === 'unreadable') {
+        if ($keyState === 'unreadable' || $keyState === 'revoked') {
             // the dismissal is tied to when this loss started, so a later loss after a reconnect shows again
             $lostAt = (int) Settings::read(self::LOST_AT_OPTION, 0);
             if ($lostAt <= 0) {

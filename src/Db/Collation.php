@@ -3,6 +3,25 @@ namespace Dosya\Backup\Db;
 
 final class Collation
 {
+    /**
+     * The full names of the collations a server has. MariaDB lists those that several character sets share once and
+     * without a character set, uca1400_ai_ci, while a table definition says utf8mb4_uca1400_ai_ci.
+     *
+     * @param array[] $rows of SHOW COLLATION
+     * @return string[]
+     */
+    public static function supported(array $rows): array
+    {
+        $names = [];
+        foreach ($rows as $r) {
+            $name = (string) $r['Collation'];
+            foreach ((string) ($r['Charset'] ?? '') === '' ? ['utf8mb4_', 'utf8mb3_', 'utf8_'] : [''] as $charset) {
+                $names[] = $charset . $name;
+            }
+        }
+        return $names;
+    }
+
     /** @param string[] $supported @return array{0:string,1:array<string,string>} */
     public static function rewrite(string $ddl, array $supported): array
     {

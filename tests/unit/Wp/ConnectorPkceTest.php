@@ -57,4 +57,18 @@ final class ConnectorPkceTest extends TestCase
         $this->assertSame(80, strlen($n) / 2);
         $this->assertSame(80, strlen(Connector::cleanName(str_repeat('a', 200))));
     }
+
+    public function testTwoConnectsMayWaitAtTheSameTime(): void
+    {
+        $p = Connector::withPending([], 'aa', 'v1', 1000);
+        $p = Connector::withPending($p, 'bb', 'v2', 1100);
+        $this->assertSame(['v1', 'v2'], array_column($p, 'verifier'));
+        $this->assertSame(['bb'], array_keys(Connector::alive($p, 1900)), 'each has its own 15 minutes');
+        foreach (['c', 'd', 'e', 'f'] as $i => $s) {
+            $p = Connector::withPending($p, $s, 'v', 1200 + $i);
+        }
+        $this->assertSame(['bb', 'c', 'd', 'e', 'f'], array_keys($p));
+        $this->assertSame([], Connector::alive(false, 1000));
+        $this->assertSame([], Connector::alive(['verifier' => 'v', 'state' => 's', 'started' => 1000], 1000), 'one an earlier version saved');
+    }
 }

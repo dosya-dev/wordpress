@@ -4,7 +4,7 @@
 # refreshes readme.txt and the directory images in wporg-assets/.
 #
 # Nothing is published unless the PHPUnit suites (PHP 8.3 and 7.4) and all
-# five e2e lanes pass first, because sites with auto-updates on install a
+# seven e2e lanes pass first, because sites with auto-updates on install a
 # release within hours.
 #
 # One-time setup in this repository, Settings > Secrets and variables >
@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        lane: [smoke, roundtrip, admin, remote, plugin-check]
+        lane: [smoke, roundtrip, admin, remote, cancel, lost-server, plugin-check]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: bin/e2e ${{ matrix.lane }}

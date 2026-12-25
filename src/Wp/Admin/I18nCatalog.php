@@ -193,6 +193,16 @@ final class I18nCatalog
             'With %1$d warnings: %2$s' => __('With %1$d warnings: %2$s', 'dosya-backup-restore-migration'),
             /* translators: %s: date and time of the restored backup. */
             'Site restored to %s. Links checked, cache cleared, maintenance page removed.' => __('Site restored to %s. Links checked, cache cleared, maintenance page removed.', 'dosya-backup-restore-migration'),
+            /* translators: %s: date and time of the restored backup. */
+            'Site restored to %s.' => __('Site restored to %s.', 'dosya-backup-restore-migration'),
+            /* translators: %d: number of warnings. */
+            'It has %d warning:' => __('It has %d warning:', 'dosya-backup-restore-migration'),
+            /* translators: %d: number of warnings. */
+            'It has %d warnings:' => __('It has %d warnings:', 'dosya-backup-restore-migration'),
+            /* translators: %d: number of warnings that are not listed. */
+            'And %d more.' => __('And %d more.', 'dosya-backup-restore-migration'),
+            /* translators: %s: site name. */
+            '[%s] Backup complete, with warnings' => __('[%s] Backup complete, with warnings', 'dosya-backup-restore-migration'),
             'Undo this restore' => __('Undo this restore', 'dosya-backup-restore-migration'),
             /* translators: 1: tables done, 2: total tables. */
             '%1$d of %2$d tables' => __('%1$d of %2$d tables', 'dosya-backup-restore-migration'),
